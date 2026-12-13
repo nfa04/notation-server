@@ -17,8 +17,8 @@ use axum::routing::get;
 use crate::app::AppState;
 use crate::auth::authorize_token;
 use crate::error::ApiError;
-use crate::rooms::ws::{Kind, open};
 use crate::rooms::valid_room;
+use crate::rooms::ws::{Kind, open};
 
 type Upgrade = WebSocketUpgradeRejection;
 
@@ -65,14 +65,18 @@ async fn connect(
     }
     let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
     let who = authorize_token(&state, &token).await?;
-    Ok(open(&state.rooms, kind, ws, &room, who.account.id, protocol))
+    Ok(open(
+        &state.rooms,
+        kind,
+        ws,
+        &room,
+        who.account.id,
+        protocol,
+    ))
 }
 
 /// The token of the request and, when it came as a subprotocol, that subprotocol (to echo).
-fn find_token(
-    headers: &HeaderMap,
-    ws: &WebSocketUpgrade,
-) -> Option<(String, Option<String>)> {
+fn find_token(headers: &HeaderMap, ws: &WebSocketUpgrade) -> Option<(String, Option<String>)> {
     if let Some(header) = headers.get(AUTHORIZATION) {
         let raw = header.to_str().ok()?.strip_prefix("Bearer ")?;
         return Some((raw.to_owned(), None));

@@ -15,8 +15,7 @@ use crate::ids::{hex, random_bytes};
 /// Standard base64, with or without padding (the app sends it padded).
 const B64: GeneralPurpose = GeneralPurpose::new(
     &STANDARD,
-    GeneralPurposeConfig::new()
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
 /// The room a public key names.

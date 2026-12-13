@@ -17,11 +17,11 @@ use common::{
     Client, Device, WAIT, close_code, join_sync, next_text, open, read_challenge, send_text,
     text_within,
 };
+use futures_util::SinkExt;
 use notation_server::app::AppState;
 use notation_server::ids::AccountId;
 use notation_server::rooms::ws::{Kind, open as admit};
 use notation_server::rooms::{Limits, Rooms};
-use futures_util::SinkExt;
 use tokio_tungstenite::tungstenite::Message;
 
 /// The account of a request is named in the `x-account` header (a number).
@@ -176,8 +176,14 @@ async fn frames_go_to_the_other_devices_and_never_back() {
     let mut b = join_sync(&router, "", &device, &[]).await;
     let mut c = join_sync(&router, "", &device, &[]).await;
     send_text(&mut a, r#"{"p":"sealed"}"#).await;
-    assert_eq!(next_text(&mut b).await.as_deref(), Some(r#"{"p":"sealed"}"#));
-    assert_eq!(next_text(&mut c).await.as_deref(), Some(r#"{"p":"sealed"}"#));
+    assert_eq!(
+        next_text(&mut b).await.as_deref(),
+        Some(r#"{"p":"sealed"}"#)
+    );
+    assert_eq!(
+        next_text(&mut c).await.as_deref(),
+        Some(r#"{"p":"sealed"}"#)
+    );
     send_text(&mut b, "second").await;
     assert_eq!(next_text(&mut a).await.as_deref(), Some("second"));
     assert_eq!(next_text(&mut c).await.as_deref(), Some("second"));
@@ -214,7 +220,10 @@ async fn devices_still_proving_neither_hear_nor_are_heard() {
         .expect("upgrade");
     let nonce = read_challenge(&mut waiting).await;
     send_text(&mut a, "secret").await;
-    assert_eq!(text_within(&mut waiting, Duration::from_millis(200)).await, None);
+    assert_eq!(
+        text_within(&mut waiting, Duration::from_millis(200)).await,
+        None
+    );
     // and it cannot talk to the room before it has proven itself either: a non-proof is refused
     send_text(&mut waiting, "hello room").await;
     assert_eq!(close_code(&mut waiting).await, 1008);
@@ -291,7 +300,11 @@ async fn an_idle_proven_device_is_closed_and_the_others_are_told() {
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
-    assert_eq!(rooms.sync.peer_count(&device.room), 1, "the quiet one was closed");
+    assert_eq!(
+        rooms.sync.peer_count(&device.room),
+        1,
+        "the quiet one was closed"
+    );
     assert_eq!(quiet_closed.await.expect("task"), 1001);
     assert!(told || next_text(&mut lively).await.as_deref() == Some(r#"{"s":"left"}"#));
 }
@@ -311,7 +324,10 @@ async fn oversize_and_binary_frames_close_with_1008() {
     assert_eq!(close_code(&mut sender).await, 1008);
 
     let mut sender = join_sync(&router, "", &device, &[]).await;
-    sender.send(Message::Binary(vec![1, 2, 3].into())).await.expect("send");
+    sender
+        .send(Message::Binary(vec![1, 2, 3].into()))
+        .await
+        .expect("send");
     assert_eq!(close_code(&mut sender).await, 1008);
 
     // the same in a live room
@@ -364,7 +380,10 @@ async fn live_rooms_relay_and_answer_ping() {
     send_text(&mut a, r#"{"p":"x"}"#).await;
     assert_eq!(next_text(&mut b).await.as_deref(), Some(r#"{"p":"x"}"#));
     assert_eq!(text_within(&mut a, Duration::from_millis(200)).await, None);
-    assert_eq!(text_within(&mut elsewhere, Duration::from_millis(100)).await, None);
+    assert_eq!(
+        text_within(&mut elsewhere, Duration::from_millis(100)).await,
+        None
+    );
     send_text(&mut b, "ping").await;
     assert_eq!(next_text(&mut b).await.as_deref(), Some("pong"));
     assert_eq!(text_within(&mut a, Duration::from_millis(200)).await, None);
@@ -379,13 +398,19 @@ async fn the_ninth_live_device_gets_429_and_no_websocket() {
         held.push(live(&router, ROOM).await);
     }
     assert_eq!(
-        open(&router, &format!("/live/{ROOM}"), &[], &[]).await.err(),
+        open(&router, &format!("/live/{ROOM}"), &[], &[])
+            .await
+            .err(),
         Some(429)
     );
     // a place frees up when a device leaves
     drop(held.pop());
     assert!(eventually(|| rooms.live.peer_count(ROOM) == 7).await);
-    assert!(open(&router, &format!("/live/{ROOM}"), &[], &[]).await.is_ok());
+    assert!(
+        open(&router, &format!("/live/{ROOM}"), &[], &[])
+            .await
+            .is_ok()
+    );
 }
 
 // ---- memory, slow consumers, per-account cap -----------------------------------------------
@@ -425,7 +450,11 @@ async fn a_slow_device_is_dropped_and_the_others_keep_going() {
     let chunk = "x".repeat(60_000);
     for i in 0..40 {
         send_text(&mut talker, &chunk).await;
-        assert_eq!(next_text(&mut fast).await.as_deref(), Some(chunk.as_str()), "{i}");
+        assert_eq!(
+            next_text(&mut fast).await.as_deref(),
+            Some(chunk.as_str()),
+            "{i}"
+        );
         if i % 50 == 49 {
             tokio::time::sleep(Duration::from_millis(1100)).await;
         }
@@ -463,7 +492,10 @@ async fn one_account_cannot_hold_more_sockets_than_the_cap() {
     assert_eq!(open(&router, &path, &mine, &[]).await.err(), Some(429));
     let sync_path = format!("/sync/{ROOM}");
     assert_eq!(open(&router, &sync_path, &mine, &[]).await.err(), Some(429));
-    assert!(open(&router, &path, &theirs, &[]).await.is_ok(), "another account is fine");
+    assert!(
+        open(&router, &path, &theirs, &[]).await.is_ok(),
+        "another account is fine"
+    );
     drop(held.pop());
     let mut tries = 0;
     while open(&router, &path, &mine, &[]).await.is_err() && tries < 100 {
@@ -499,11 +531,18 @@ async fn the_real_endpoints_refuse_without_a_valid_token() {
     let router = notation_server::app::router(lazy_state());
     for kind in ["sync", "live"] {
         let path = format!("/api/{kind}/{ROOM}");
-        assert_eq!(open(&router, &path, &[], &[]).await.err(), Some(401), "no token");
+        assert_eq!(
+            open(&router, &path, &[], &[]).await.err(),
+            Some(401),
+            "no token"
+        );
         let bad = [("authorization", "Bearer not-a-token")];
         assert_eq!(open(&router, &path, &bad, &[]).await.err(), Some(401));
         let wrong_scheme = [("authorization", "Basic abc")];
-        assert_eq!(open(&router, &path, &wrong_scheme, &[]).await.err(), Some(401));
+        assert_eq!(
+            open(&router, &path, &wrong_scheme, &[]).await.err(),
+            Some(401)
+        );
         // a subprotocol that is not the token one is not a token
         let other = ["chat"];
         assert_eq!(open(&router, &path, &[], &other).await.err(), Some(401));
@@ -526,7 +565,9 @@ async fn a_plain_request_to_a_room_is_a_404() {
     use axum::http::Request;
     use tower::ServiceExt;
     let router = notation_server::app::router(lazy_state());
-    let req = Request::get(format!("/api/sync/{ROOM}")).body(Body::empty()).expect("req");
+    let req = Request::get(format!("/api/sync/{ROOM}"))
+        .body(Body::empty())
+        .expect("req");
     let resp = router.oneshot(req).await.expect("response");
     assert_eq!(resp.status(), 404);
 }

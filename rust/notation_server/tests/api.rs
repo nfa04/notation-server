@@ -1415,11 +1415,16 @@ async fn rooms_need_a_valid_device_token() {
     // an unknown (well-formed) token, and a token in the query, are refused
     let unknown = format!("notation-token.{}", key(9));
     assert_eq!(
-        common::open(&app.router, &sync_path, &[], &[&unknown]).await.err(),
+        common::open(&app.router, &sync_path, &[], &[&unknown])
+            .await
+            .err(),
         Some(401)
     );
     let query = format!("{sync_path}?token={alice}");
-    assert_eq!(common::open(&app.router, &query, &[], &[]).await.err(), Some(401));
+    assert_eq!(
+        common::open(&app.router, &query, &[], &[]).await.err(),
+        Some(401)
+    );
 }
 
 #[tokio::test]
@@ -1433,22 +1438,34 @@ async fn revoked_and_disabled_tokens_cannot_open_rooms() {
     let bob = user(&app, "bob", 2).await;
     let proto = |t: &str| format!("notation-token.{t}");
 
-    assert!(common::open(&app.router, &path, &[], &[&proto(&alice)]).await.is_ok());
+    assert!(
+        common::open(&app.router, &path, &[], &[&proto(&alice)])
+            .await
+            .is_ok()
+    );
     assert!(
         admin::set_disabled(&app.pool, "alice", true)
             .await
             .expect("disable")
     );
     assert_eq!(
-        common::open(&app.router, &path, &[], &[&proto(&alice)]).await.err(),
+        common::open(&app.router, &path, &[], &[&proto(&alice)])
+            .await
+            .err(),
         Some(401)
     );
     // bob is not affected
-    assert!(common::open(&app.router, &path, &[], &[&proto(&bob)]).await.is_ok());
+    assert!(
+        common::open(&app.router, &path, &[], &[&proto(&bob)])
+            .await
+            .is_ok()
+    );
     let out = post_json(&app.router, "/api/auth/logout", Some(&bob), &json!({})).await;
     assert_eq!(out.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        common::open(&app.router, &path, &[], &[&proto(&bob)]).await.err(),
+        common::open(&app.router, &path, &[], &[&proto(&bob)])
+            .await
+            .err(),
         Some(401)
     );
 }
@@ -1468,19 +1485,31 @@ async fn members_with_the_secret_relay_and_others_with_a_token_cannot_join() {
     // two devices of one profile, on two accounts' tokens, meet in the room (the room is named
     // by the profile's key, the token only says "a member of this server")
     let path = format!("/api/sync/{}", device.room);
-    let (mut one, _) = common::open(&app.router, &path, &[], &[&a]).await.expect("one");
+    let (mut one, _) = common::open(&app.router, &path, &[], &[&a])
+        .await
+        .expect("one");
     let nonce = common::read_challenge(&mut one).await;
     common::send_text(&mut one, &device.answer(&device.room, &nonce)).await;
-    assert_eq!(common::next_text(&mut one).await.as_deref(), Some(r#"{"s":"ready"}"#));
-    let (mut two, _) = common::open(&app.router, &path, &[], &[&b]).await.expect("two");
+    assert_eq!(
+        common::next_text(&mut one).await.as_deref(),
+        Some(r#"{"s":"ready"}"#)
+    );
+    let (mut two, _) = common::open(&app.router, &path, &[], &[&b])
+        .await
+        .expect("two");
     let nonce = common::read_challenge(&mut two).await;
     common::send_text(&mut two, &device.answer(&device.room, &nonce)).await;
-    assert_eq!(common::next_text(&mut two).await.as_deref(), Some(r#"{"s":"ready"}"#));
+    assert_eq!(
+        common::next_text(&mut two).await.as_deref(),
+        Some(r#"{"s":"ready"}"#)
+    );
     common::send_text(&mut one, "sealed").await;
     assert_eq!(common::next_text(&mut two).await.as_deref(), Some("sealed"));
 
     // a member who does not know the profile's secret gets nowhere, token or not
-    let (mut c, _) = common::open(&app.router, &path, &[], &[&b]).await.expect("upgrade");
+    let (mut c, _) = common::open(&app.router, &path, &[], &[&b])
+        .await
+        .expect("upgrade");
     let nonce = common::read_challenge(&mut c).await;
     common::send_text(&mut c, &stranger.answer(&device.room, &nonce)).await;
     assert_eq!(common::close_code(&mut c).await, 1008);
@@ -1496,13 +1525,23 @@ async fn the_socket_cap_is_per_account() {
     let proto = |t: &str| format!("notation-token.{t}");
     let room = |n: u8| format!("/api/live/{n:032x}");
 
-    let (_a1, _) = common::open(&app.router, &room(1), &[], &[&proto(&alice)]).await.expect("1");
-    let (_a2, _) = common::open(&app.router, &room(2), &[], &[&proto(&alice)]).await.expect("2");
+    let (_a1, _) = common::open(&app.router, &room(1), &[], &[&proto(&alice)])
+        .await
+        .expect("1");
+    let (_a2, _) = common::open(&app.router, &room(2), &[], &[&proto(&alice)])
+        .await
+        .expect("2");
     assert_eq!(
-        common::open(&app.router, &room(3), &[], &[&proto(&alice)]).await.err(),
+        common::open(&app.router, &room(3), &[], &[&proto(&alice)])
+            .await
+            .err(),
         Some(429)
     );
-    assert!(common::open(&app.router, &room(3), &[], &[&proto(&bob)]).await.is_ok());
+    assert!(
+        common::open(&app.router, &room(3), &[], &[&proto(&bob)])
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1515,7 +1554,15 @@ async fn the_ninth_live_device_of_a_room_gets_429_through_the_real_router() {
     let path = format!("/api/live/{}", "ab".repeat(16));
     let mut held = Vec::new();
     for _ in 0..8 {
-        held.push(common::open(&app.router, &path, &[], &[&proto]).await.expect("peer").0);
+        held.push(
+            common::open(&app.router, &path, &[], &[&proto])
+                .await
+                .expect("peer")
+                .0,
+        );
     }
-    assert_eq!(common::open(&app.router, &path, &[], &[&proto]).await.err(), Some(429));
+    assert_eq!(
+        common::open(&app.router, &path, &[], &[&proto]).await.err(),
+        Some(429)
+    );
 }

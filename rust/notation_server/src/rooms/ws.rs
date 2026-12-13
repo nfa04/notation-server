@@ -285,7 +285,10 @@ async fn relay_loop(
 
 /// Writes one message; false when the device is gone or too slow to take it.
 async fn send(socket: &mut WebSocket, msg: Message, limits: &Limits) -> bool {
-    matches!(timeout(limits.send_timeout, socket.send(msg)).await, Ok(Ok(())))
+    matches!(
+        timeout(limits.send_timeout, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
 }
 
 /// Sends a close frame with `code` and waits a moment for the device's answer.
@@ -332,7 +335,10 @@ mod tests {
             Incoming::Text("hi".into())
         );
         let edge = "a".repeat(MAX_FRAME_BYTES);
-        assert!(matches!(classify(text(edge), &mut gate, t), Incoming::Text(_)));
+        assert!(matches!(
+            classify(text(edge), &mut gate, t),
+            Incoming::Text(_)
+        ));
         let over = "a".repeat(MAX_FRAME_BYTES + 1);
         assert_eq!(classify(text(over), &mut gate, t), Incoming::Violation);
         // limit counts bytes, not characters
@@ -346,6 +352,9 @@ mod tests {
             classify(Message::Ping(Vec::new().into()), &mut gate, t),
             Incoming::Control
         );
-        assert_eq!(classify(Message::Close(None), &mut gate, t), Incoming::Close);
+        assert_eq!(
+            classify(Message::Close(None), &mut gate, t),
+            Incoming::Close
+        );
     }
 }
