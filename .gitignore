@@ -1,0 +1,6 @@
+/target/
+**/target/
+.dart_tool/
+host_worker/build/
+.env
+*.pem
