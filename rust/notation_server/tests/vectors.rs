@@ -43,28 +43,57 @@ fn the_apps_sign_in_vectors_hold() {
 
         let password = unhex(&case["input"]["password_utf8_hex"]);
         let mut out = [0u8; 32];
-        argon.hash_password_into(&password, &salt, &mut out).expect("argon2");
-        assert_eq!(out.as_slice(), unhex(&case["argon2id_hex"]), "{name}: argon2id");
+        argon
+            .hash_password_into(&password, &salt, &mut out)
+            .expect("argon2");
+        assert_eq!(
+            out.as_slice(),
+            unhex(&case["argon2id_hex"]),
+            "{name}: argon2id"
+        );
 
         let hk = Hkdf::<Sha256>::new(None, &out);
         let mut auth = [0u8; 32];
-        hk.expand(b"notation-server auth v1", &mut auth).expect("hkdf");
-        assert_eq!(URL_SAFE_NO_PAD.encode(auth), case["auth_key"].as_str().expect("k"), "{name}");
+        hk.expand(b"notation-server auth v1", &mut auth)
+            .expect("hkdf");
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(auth),
+            case["auth_key"].as_str().expect("k"),
+            "{name}"
+        );
         let mut bag = [0u8; 32];
-        hk.expand(b"notation-server keybag v1", &mut bag).expect("hkdf");
-        assert_eq!(bag.as_slice(), unhex(&case["keybag_key_hex"]), "{name}: keybag key");
+        hk.expand(b"notation-server keybag v1", &mut bag)
+            .expect("hkdf");
+        assert_eq!(
+            bag.as_slice(),
+            unhex(&case["keybag_key_hex"]),
+            "{name}: keybag key"
+        );
 
         let kb = &case["keybag"];
-        let sealed = URL_SAFE_NO_PAD.decode(kb["sealed_b64url"].as_str().expect("s")).expect("b64");
+        let sealed = URL_SAFE_NO_PAD
+            .decode(kb["sealed_b64url"].as_str().expect("s"))
+            .expect("b64");
         let nonce = unhex(&kb["nonce_hex"]);
-        assert_eq!(&sealed[..24], nonce.as_slice(), "{name}: nonce leads the sealed bytes");
+        assert_eq!(
+            &sealed[..24],
+            nonce.as_slice(),
+            "{name}: nonce leads the sealed bytes"
+        );
         let cipher = XChaCha20Poly1305::new(&bag.into());
         let plain = cipher
             .decrypt(
                 XNonce::from_slice(&sealed[..24]),
-                Payload { msg: &sealed[24..], aad: kb["aad"].as_str().expect("aad").as_bytes() },
+                Payload {
+                    msg: &sealed[24..],
+                    aad: kb["aad"].as_str().expect("aad").as_bytes(),
+                },
             )
             .expect("the keybag opens");
-        assert_eq!(plain, kb["plain_json"].as_str().expect("json").as_bytes(), "{name}");
+        assert_eq!(
+            plain,
+            kb["plain_json"].as_str().expect("json").as_bytes(),
+            "{name}"
+        );
     }
 }
