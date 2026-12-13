@@ -1,0 +1,5 @@
+# Both advisories concern crates that appear in Cargo.lock only because sqlx's `migrate!` macro
+# lists every database driver; neither is compiled (`cargo tree -i rsa` and `-i libsqlite3-sys`
+# print nothing). The server speaks PostgreSQL only.
+[advisories]
+ignore = ["RUSTSEC-2026-0459", "RUSTSEC-2023-0071"]
