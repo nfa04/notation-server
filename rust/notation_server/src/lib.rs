@@ -12,6 +12,7 @@ pub mod error;
 pub mod fsstore;
 pub mod ids;
 pub mod ratelimit;
+pub mod rooms;
 pub mod routes;
 pub mod storemeta;
 

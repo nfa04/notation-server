@@ -205,43 +205,49 @@ impl FromRequestParts<AppState> for Authorized {
         let raw = header
             .strip_prefix("Bearer ")
             .ok_or(ApiError::Unauthorized)?;
-        let token = DeviceToken::parse(raw).ok_or(ApiError::Unauthorized)?;
-        let hash = token.hash();
-        let row: Option<AuthRow> = sqlx::query_as(
-            "SELECT d.id, d.token_hash, d.last_seen, a.id, a.username, a.mode, a.is_admin, a.quota_bytes \
-             FROM devices d JOIN accounts a ON a.id = d.account_id \
-             WHERE d.token_hash = $1 AND d.revoked_at IS NULL AND NOT a.disabled",
-        )
-        .bind(hash.as_bytes())
-        .fetch_optional(&state.db)
-        .await?;
-        let (device, stored, last_seen, account, username, mode, is_admin, quota_bytes) =
-            row.ok_or(ApiError::Unauthorized)?;
-        if !hash.ct_eq_bytes(&stored) {
-            return Err(ApiError::Unauthorized);
-        }
-        let mode = Mode::parse(&mode).ok_or(ApiError::Internal)?;
-        let now = unix_now();
-        if last_seen.is_none_or(|t| t < now - 60)
-            && let Err(e) = sqlx::query("UPDATE devices SET last_seen = $2 WHERE id = $1")
-                .bind(device)
-                .bind(now)
-                .execute(&state.db)
-                .await
-        {
-            tracing::warn!(error = %e, "could not update last_seen");
-        }
-        Ok(Self {
-            account: AccountInfo {
-                id: AccountId::from_uuid(account),
-                username,
-                mode,
-                is_admin,
-                quota_bytes,
-            },
-            device_id: DeviceId::from_uuid(device),
-        })
+        authorize_token(state, raw).await
     }
+}
+
+/// Checks a raw device token against the database. The extractor above reads it from the
+/// `Authorization` header; the WebSocket routes may also get it from a subprotocol.
+pub async fn authorize_token(state: &AppState, raw: &str) -> Result<Authorized, ApiError> {
+    let token = DeviceToken::parse(raw).ok_or(ApiError::Unauthorized)?;
+    let hash = token.hash();
+    let row: Option<AuthRow> = sqlx::query_as(
+        "SELECT d.id, d.token_hash, d.last_seen, a.id, a.username, a.mode, a.is_admin, a.quota_bytes \
+         FROM devices d JOIN accounts a ON a.id = d.account_id \
+         WHERE d.token_hash = $1 AND d.revoked_at IS NULL AND NOT a.disabled",
+    )
+    .bind(hash.as_bytes())
+    .fetch_optional(&state.db)
+    .await?;
+    let (device, stored, last_seen, account, username, mode, is_admin, quota_bytes) =
+        row.ok_or(ApiError::Unauthorized)?;
+    if !hash.ct_eq_bytes(&stored) {
+        return Err(ApiError::Unauthorized);
+    }
+    let mode = Mode::parse(&mode).ok_or(ApiError::Internal)?;
+    let now = unix_now();
+    if last_seen.is_none_or(|t| t < now - 60)
+        && let Err(e) = sqlx::query("UPDATE devices SET last_seen = $2 WHERE id = $1")
+            .bind(device)
+            .bind(now)
+            .execute(&state.db)
+            .await
+    {
+        tracing::warn!(error = %e, "could not update last_seen");
+    }
+    Ok(Authorized {
+        account: AccountInfo {
+            id: AccountId::from_uuid(account),
+            username,
+            mode,
+            is_admin,
+            quota_bytes,
+        },
+        device_id: DeviceId::from_uuid(device),
+    })
 }
 
 #[cfg(test)]

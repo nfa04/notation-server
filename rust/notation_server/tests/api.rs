@@ -1,6 +1,8 @@
 //! API tests. The ones that need PostgreSQL read DATABASE_URL and skip (with a note) when it is not
 //! set. Each test works in a schema of its own, so they can run side by side.
 
+mod common;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -30,6 +32,7 @@ fn test_config(dir: &std::path::Path, url: &str) -> Config {
         trust_proxy: false,
         rate_ip_per_min: 10_000,
         rate_account_per_min: 10_000,
+        max_sockets_per_account: 32,
     }
 }
 
@@ -1380,4 +1383,139 @@ async fn another_accounts_token_reaches_nothing_of_mine() {
         .map(Iterator::count)
         .unwrap_or(0);
     assert_eq!(dirs, 2);
+}
+
+// ---- device sync and live rooms: the token check with a real database -----------------------
+
+#[tokio::test]
+async fn rooms_need_a_valid_device_token() {
+    let Some(app) = setup(|_| {}).await else {
+        return;
+    };
+    let device = common::Device::new(1);
+    let sync_path = format!("/api/sync/{}", device.room);
+    let live_path = format!("/api/live/{}", device.room);
+    let alice = user(&app, "alice", 1).await;
+
+    // header token and subprotocol token both work; the subprotocol is echoed back
+    let bearer = format!("Bearer {alice}");
+    let (_a, chosen) = common::open(&app.router, &sync_path, &[("authorization", &bearer)], &[])
+        .await
+        .expect("header token");
+    assert_eq!(chosen, None);
+    let proto = format!("notation-token.{alice}");
+    let (_b, chosen) = common::open(&app.router, &sync_path, &[], &[&proto])
+        .await
+        .expect("subprotocol token");
+    assert_eq!(chosen.as_deref(), Some(proto.as_str()));
+    let (_c, _) = common::open(&app.router, &live_path, &[], &[&proto])
+        .await
+        .expect("live with subprotocol token");
+
+    // an unknown (well-formed) token, and a token in the query, are refused
+    let unknown = format!("notation-token.{}", key(9));
+    assert_eq!(
+        common::open(&app.router, &sync_path, &[], &[&unknown]).await.err(),
+        Some(401)
+    );
+    let query = format!("{sync_path}?token={alice}");
+    assert_eq!(common::open(&app.router, &query, &[], &[]).await.err(), Some(401));
+}
+
+#[tokio::test]
+async fn revoked_and_disabled_tokens_cannot_open_rooms() {
+    let Some(app) = setup(|_| {}).await else {
+        return;
+    };
+    let device = common::Device::new(1);
+    let path = format!("/api/sync/{}", device.room);
+    let alice = user(&app, "alice", 1).await;
+    let bob = user(&app, "bob", 2).await;
+    let proto = |t: &str| format!("notation-token.{t}");
+
+    assert!(common::open(&app.router, &path, &[], &[&proto(&alice)]).await.is_ok());
+    assert!(
+        admin::set_disabled(&app.pool, "alice", true)
+            .await
+            .expect("disable")
+    );
+    assert_eq!(
+        common::open(&app.router, &path, &[], &[&proto(&alice)]).await.err(),
+        Some(401)
+    );
+    // bob is not affected
+    assert!(common::open(&app.router, &path, &[], &[&proto(&bob)]).await.is_ok());
+    let out = post_json(&app.router, "/api/auth/logout", Some(&bob), &json!({})).await;
+    assert_eq!(out.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        common::open(&app.router, &path, &[], &[&proto(&bob)]).await.err(),
+        Some(401)
+    );
+}
+
+#[tokio::test]
+async fn members_with_the_secret_relay_and_others_with_a_token_cannot_join() {
+    let Some(app) = setup(|_| {}).await else {
+        return;
+    };
+    let alice = user(&app, "alice", 1).await;
+    let bob = user(&app, "bob", 2).await;
+    let device = common::Device::new(3);
+    let stranger = common::Device::new(4);
+    let proto = |t: &str| format!("notation-token.{t}");
+    let (a, b) = (proto(&alice), proto(&bob));
+
+    // two devices of one profile, on two accounts' tokens, meet in the room (the room is named
+    // by the profile's key, the token only says "a member of this server")
+    let path = format!("/api/sync/{}", device.room);
+    let (mut one, _) = common::open(&app.router, &path, &[], &[&a]).await.expect("one");
+    let nonce = common::read_challenge(&mut one).await;
+    common::send_text(&mut one, &device.answer(&device.room, &nonce)).await;
+    assert_eq!(common::next_text(&mut one).await.as_deref(), Some(r#"{"s":"ready"}"#));
+    let (mut two, _) = common::open(&app.router, &path, &[], &[&b]).await.expect("two");
+    let nonce = common::read_challenge(&mut two).await;
+    common::send_text(&mut two, &device.answer(&device.room, &nonce)).await;
+    assert_eq!(common::next_text(&mut two).await.as_deref(), Some(r#"{"s":"ready"}"#));
+    common::send_text(&mut one, "sealed").await;
+    assert_eq!(common::next_text(&mut two).await.as_deref(), Some("sealed"));
+
+    // a member who does not know the profile's secret gets nowhere, token or not
+    let (mut c, _) = common::open(&app.router, &path, &[], &[&b]).await.expect("upgrade");
+    let nonce = common::read_challenge(&mut c).await;
+    common::send_text(&mut c, &stranger.answer(&device.room, &nonce)).await;
+    assert_eq!(common::close_code(&mut c).await, 1008);
+}
+
+#[tokio::test]
+async fn the_socket_cap_is_per_account() {
+    let Some(app) = setup(|c| c.max_sockets_per_account = 2).await else {
+        return;
+    };
+    let alice = user(&app, "alice", 1).await;
+    let bob = user(&app, "bob", 2).await;
+    let proto = |t: &str| format!("notation-token.{t}");
+    let room = |n: u8| format!("/api/live/{n:032x}");
+
+    let (_a1, _) = common::open(&app.router, &room(1), &[], &[&proto(&alice)]).await.expect("1");
+    let (_a2, _) = common::open(&app.router, &room(2), &[], &[&proto(&alice)]).await.expect("2");
+    assert_eq!(
+        common::open(&app.router, &room(3), &[], &[&proto(&alice)]).await.err(),
+        Some(429)
+    );
+    assert!(common::open(&app.router, &room(3), &[], &[&proto(&bob)]).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_ninth_live_device_of_a_room_gets_429_through_the_real_router() {
+    let Some(app) = setup(|c| c.max_sockets_per_account = 100).await else {
+        return;
+    };
+    let alice = user(&app, "alice", 1).await;
+    let proto = format!("notation-token.{alice}");
+    let path = format!("/api/live/{}", "ab".repeat(16));
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(common::open(&app.router, &path, &[], &[&proto]).await.expect("peer").0);
+    }
+    assert_eq!(common::open(&app.router, &path, &[], &[&proto]).await.err(), Some(429));
 }

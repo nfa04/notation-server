@@ -1,4 +1,4 @@
-# Notation Server API (phase 1a)
+# Notation Server API (phase 1a + device-sync rooms)
 
 All endpoints are under `/api`. Bodies are JSON unless noted. Binary values (keys, keybags,
 tokens) are URL-safe base64 without padding. Timestamps are unix seconds. Errors have the form
@@ -16,7 +16,7 @@ tokens) are URL-safe base64 without padding. Timestamps are unix seconds. Errors
 | 409 | `username_taken`, `path_is_file`, `path_is_directory` | |
 | 412 | `precondition_failed` | `If-Match` / `If-None-Match` / `base_version` did not hold |
 | 413 | `file_too_large` | over `MAX_FILE_BYTES` |
-| 429 | `rate_limited` | `Retry-After` says how many seconds |
+| 429 | `rate_limited` | `Retry-After` says how many seconds; also a full room or too many open sockets (WebSocket routes) |
 | 507 | `quota_exceeded` | the write would take the account over its quota |
 
 ## Authentication
@@ -28,7 +28,7 @@ revoked.
 ### `GET /api/info`
 ```json
 {"name": "notation-server", "version": "0.0.1", "edit_format_version": 1,
- "features": ["accounts", "invites", "devices", "keybag", "store"],
+ "features": ["accounts", "invites", "devices", "keybag", "store", "sync_rooms", "live_rooms"],
  "registration": "invite", "max_file_bytes": 67108864}
 ```
 
@@ -113,6 +113,64 @@ entry with an `If-Match` is 412 too.
 reading it; the directories on the way are made, what is at `to` is replaced, nothing happens
 when `from` is gone (204). A path inside the other is 400 `move_into_itself`.
 
+## Device-sync and live rooms (WebSocket)
+
+Members of the server only. The wire protocol is the one of the app's signalling servers
+(`tool/signaling/README.md` in the app repository), so the app's `ServerSyncRoom` and live-session
+transport work against `<server>/api` as their signalling address. The server relays text
+frames and keeps nothing: no log, no storage; room names, tokens, addresses and frames are never
+logged. A room exists only while a device is in it or on its way in.
+
+**Token.** A WebSocket upgrade needs a device token, in one of two ways (checked before the
+upgrade: a bad token is an ordinary HTTP 401, no WebSocket):
+
+1. `Authorization: Bearer <device_token>` (apps, tools).
+2. `Sec-WebSocket-Protocol: notation-token.<device_token>` for browsers, which cannot set headers on
+   a WebSocket (`new WebSocket(url, ["notation-token.<token>"])`). The server answers with that same
+   subprotocol, as the handshake requires.
+
+A `?token=` query is **not** accepted on purpose (URLs end up in proxy logs and browser history). A
+revoked token, a disabled account or a token that does not exist is 401; a token of any member
+works for any room (the token says "member of this server"; the room's secret is the key below).
+Anything that is not a WebSocket upgrade, or has a room name that is not 32 lowercase hex digits,
+is 404.
+
+### `GET /api/sync/{room}` (WebSocket)
+
+`{room}` is the first 16 bytes of the SHA-256 of an Ed25519 public key, as 32 hex digits.
+
+1. The server sends `{"s":"challenge","n":"<32 hex random digits>"}` (a new one per connection).
+2. Within 8 seconds the device answers `{"s":"auth","k":"<base64 public key, 32 bytes>","g":"<base64
+   signature, 64 bytes>"}`, the signature over the UTF-8 text `uninotes-sync-v1|<room>|<n>`.
+3. If `SHA-256(k)[0..16]` is the room and the signature holds, the server answers `{"s":"ready"}`.
+   Otherwise (also: nothing in 8 seconds, a first frame that is not the proof) it closes with 1008.
+4. From then on text frames go to every other proven device of the room, never back to the sender;
+   a device that has not proven itself neither hears nor is heard. At most 8 proven devices (the 9th
+   is closed with 1013 after its proof); at most 16 devices still proving themselves (more: HTTP 429).
+5. A text frame that is exactly `ping` is answered with `pong` and not relayed. The app pings every
+   20 s. A proven device that sent no text frame for 70 s is closed (1001).
+6. When a proven device leaves, the others get `{"s":"left"}` (not which one).
+7. `{"s":"ice"}` is answered to the sender only with `{"s":"ice","none":"unconfigured"}`: this server
+   has no TURN relay.
+
+### `GET /api/live/{room}` (WebSocket)
+
+A plain relay, no proof. `{room}` is 32 lowercase hex digits. The 9th device of a room gets HTTP 429
+and no WebSocket. Text frames go to every other device, unchanged; `ping` is answered with `pong`;
+`{"s":"ice"}` is answered like above. A device that sent nothing (not even a protocol pong) for 90 s
+is closed. No `left` notice, as in the reference servers.
+
+### Limits (both)
+
+| | |
+|---|---|
+| frame size | 65 536 bytes of UTF-8; a larger one closes with 1008 |
+| frame type | text only; a binary frame closes with 1008 |
+| rate | 60 frames in one second; the 61st closes with 1008 |
+| slow consumer | each device has a queue of 64 frames; one that falls further behind (or whose socket does not take a write within 10 s) is closed with 1013 and the others never wait for it |
+| sockets per account | `MAX_SOCKETS_PER_ACCOUNT` (default 32, all rooms together); more: HTTP 429 |
+| liveness | the server sends WebSocket ping frames every 25 s |
+
 ## Rate limits
 
 `register` and `login` take one token from a bucket for the client address and one for the
@@ -124,7 +182,7 @@ last `X-Forwarded-For` entry.
 
 `DATABASE_URL` (required), `DATA_DIR` (default `data`), `BIND` (default `127.0.0.1:8080`),
 `MAX_FILE_BYTES` (64 MiB), `DEFAULT_QUOTA_BYTES` (5 GiB), `TRUST_PROXY`, `RATE_IP_PER_MIN`,
-`RATE_ACCOUNT_PER_MIN`. Migrations run at start.
+`RATE_ACCOUNT_PER_MIN`, `MAX_SOCKETS_PER_ACCOUNT` (32). Migrations run at start.
 
 ## Admin commands
 

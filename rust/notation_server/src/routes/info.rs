@@ -10,7 +10,7 @@ pub async fn info(State(state): State<AppState>) -> Json<Value> {
         "name": "notation-server",
         "version": env!("CARGO_PKG_VERSION"),
         "edit_format_version": EDIT_FORMAT_VERSION,
-        "features": ["accounts", "invites", "devices", "keybag", "store"],
+        "features": ["accounts", "invites", "devices", "keybag", "store", "sync_rooms", "live_rooms"],
         "registration": "invite",
         "max_file_bytes": state.cfg.max_file_bytes,
     }))

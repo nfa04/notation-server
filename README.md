@@ -3,9 +3,10 @@
 A self-hostable, multi-account server for [Notation](https://github.com/nfa04/notation): sync storage (blind or transparent per
 account), live editing with the server as the session host, sharing between accounts, and the web app.
 
-Status: phase 1a (server base) is built: accounts with invite-only registration, per-device
+Status: phase 1a (server base) and the device-sync rooms are built: accounts with invite-only registration, per-device
 tokens, keybag storage, the file store API (the app's `CloudFolder` contract), quotas, rate limits
-and an admin CLI. Live sessions, sharing and the web app come in later phases. See
+and an admin CLI, plus the `/api/sync/<room>` and `/api/live/<room>` WebSocket rooms of the app's
+signalling protocol (members only). Server-hosted live sessions, sharing and the web app come in later phases. See
 [docs/PLAN.md](docs/PLAN.md), [docs/server/api.md](docs/server/api.md) and
 [docs/server/security.md](docs/server/security.md).
 

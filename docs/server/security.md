@@ -1,4 +1,4 @@
-# Security model (phase 1a)
+# Security model (phase 1a + device-sync rooms)
 
 ## What the server sees
 
@@ -59,7 +59,20 @@ either mode (the folder layout is part of the sync design).
 - The server logs no tokens, keys, file names or contents. Database errors are logged without
   request data.
 
+## Rooms
+
+- A WebSocket needs a valid device token, checked before the upgrade (header, or the
+  `notation-token.<token>` subprotocol for browsers; never the URL). Tokens are compared as for the
+  rest of the API; the proof of `/sync` rooms uses constant-time comparison and `verify_strict`.
+- Room membership is by knowledge of the profile's key (Ed25519 proof against the room name), not by
+  account: the server never learns the profile secret and cannot tell which account's device it is
+  relaying for beyond the token. Frames are sealed by the devices; the server relays them blindly.
+- Room names, tokens, addresses and frames are never logged. Rooms live in memory only and vanish
+  with their last device.
+- Bounded everything: 8 devices per room, 16 still proving, 65 536-byte text frames, 60 frames/s,
+  64-frame queue per device (a slow one is closed, never waited for), 32 sockets per account.
+
 ## Not in this phase
 
-TLS (run behind a reverse proxy such as Caddy), the live-session rooms, sharing between
+TLS (run behind a reverse proxy such as Caddy), server-hosted live sessions (the `/live` relay is only a signalling relay), sharing between
 accounts, the admin HTTP API, and the wire-format vectors with the app.

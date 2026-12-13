@@ -14,8 +14,9 @@ name = "notation-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+ed25519-dalek = "2"
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 hmac = "0.12"
@@ -26,12 +27,16 @@ sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "migrate", "macros"] }
 subtle = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "signal", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "signal", "net", "io-util", "time", "sync"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["server", "http1", "tokio", "service"] }
+tokio-tungstenite = "0.29"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

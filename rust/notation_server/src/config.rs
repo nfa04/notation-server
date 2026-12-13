@@ -14,6 +14,8 @@ pub struct Config {
     /// Attempts per minute on the auth endpoints, per client address and per username.
     pub rate_ip_per_min: u32,
     pub rate_account_per_min: u32,
+    /// Open WebSockets (sync and live rooms) one account may have at once.
+    pub max_sockets_per_account: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +48,8 @@ impl Config {
                 .map_err(|_| ConfigError::BadNumber("RATE_IP_PER_MIN"))?,
             rate_account_per_min: u32::try_from(number("RATE_ACCOUNT_PER_MIN", 10)?)
                 .map_err(|_| ConfigError::BadNumber("RATE_ACCOUNT_PER_MIN"))?,
+            max_sockets_per_account: usize::try_from(number("MAX_SOCKETS_PER_ACCOUNT", 32)?)
+                .map_err(|_| ConfigError::BadNumber("MAX_SOCKETS_PER_ACCOUNT"))?,
         })
     }
 
