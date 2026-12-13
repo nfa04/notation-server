@@ -1,0 +1,19 @@
+name: notation_host_worker
+description: "The Notation Server host worker: hosts live sessions of transparent notes with the app session engine, over framed stdin/stdout."
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  crypto: ^3.0.7
+  notation_content:
+    git:
+      url: https://github.com/nfa04/notation.git
+      path: packages/notation_content
+      ref: main
+  path: ^1.9.1
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.24.0

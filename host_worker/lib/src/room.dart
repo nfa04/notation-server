@@ -1,0 +1,294 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:notation_content/collab/invite.dart';
+import 'package:notation_content/collab/replica.dart';
+import 'package:notation_content/collab/session.dart';
+import 'package:notation_content/data/note_data.dart';
+import 'package:notation_content/data/note_file.dart';
+import 'package:notation_content/models/canvas_models.dart';
+// (the plain-VM copy of dart:ui's Offset: the analyzer of a program without Flutter cannot resolve the shim that picks it, see ui_types.dart)
+// ignore: implementation_imports
+import 'package:notation_content/src/ui_types_pure.dart' show Offset;
+
+import 'bridge.dart';
+
+/// How a room is made.
+class RoomConfig {
+  final String room;
+
+  /// The file of the note (absolute, already checked by [RootedPaths]), and the name the server knows it by.
+  final String path;
+  final String relativePath;
+
+  /// The secret of the session's invite (32 bytes): the guests seal everything with keys made from it.
+  final Uint8List secret;
+
+  /// The note as bytes, when the server gives it instead of the worker reading [path].
+  final Uint8List? bytes;
+
+  /// A note that does not exist yet is made (an empty one) instead of refused.
+  final bool create;
+  final String? noteId;
+  final String hostName;
+  final String? hostUid;
+
+  /// A change is written this long after it, or at the latest [saveWithin] after the first one not yet written.
+  final Duration saveAfter;
+  final Duration saveWithin;
+
+  const RoomConfig({
+    required this.room,
+    required this.path,
+    required this.relativePath,
+    required this.secret,
+    this.bytes,
+    this.create = false,
+    this.noteId,
+    this.hostName = 'Server',
+    this.hostUid,
+    this.saveAfter = const Duration(seconds: 2),
+    this.saveWithin = const Duration(seconds: 10),
+  });
+}
+
+/// What a room tells the worker (which tells the server).
+class RoomEvents {
+  final void Function(String peer, Uint8List frame) sendFrame;
+  final void Function(String peer, String reason) closePeer;
+  final void Function(String path, int size) saved;
+  final void Function(String code, String message, {String? peer}) error;
+  const RoomEvents({required this.sendFrame, required this.closePeer, required this.saved, required this.error});
+}
+
+/// One open note: a headless host (the session engine of the app, with the guests' links on the server's sockets) and the note file kept
+/// up to date.
+class HostRoom {
+  final RoomConfig config;
+  final RoomEvents _events;
+  final BridgeTransport _transport = BridgeTransport();
+  final Map<String, BridgeChannel> _channels = {};
+  late final CollabSession _session;
+  late NoteData _note;
+  ParsedNoteFile? _parsed;
+  final Map<String, ({Uint8List bytes, String extension})> _images = {};
+  DateTime Function() clock;
+
+  /// The zone the room runs in (see `HostWorker`): an error nobody catches in it ends this room.
+  final Zone zone = Zone.current;
+
+  Timer? _saveTimer, _lastGuestTimer;
+  DateTime? _dirtySince;
+  Future<void> _writing = Future.value();
+  int _tmpCounter = 0;
+  bool _closed = false;
+
+  HostRoom._(this.config, this._events, this.clock);
+
+  /// Opens the room: reads the note, makes the host session. Throws [NoteFileException] or [FileSystemException] when the note cannot be had.
+  static Future<HostRoom> open(RoomConfig config, RoomEvents events, {DateTime Function()? clock}) async {
+    final r = HostRoom._(config, events, clock ?? DateTime.now);
+    await r._load();
+    r._start();
+    return r;
+  }
+
+  NoteData get note => _note;
+  CollabSession get session => _session;
+  bool get isClosed => _closed;
+  int get peerCount => _channels.length;
+
+  Future<void> _load() async {
+    Uint8List? bytes = config.bytes;
+    if (bytes == null) {
+      final file = File(config.path);
+      if (file.existsSync()) {
+        bytes = await file.readAsBytes();
+      } else if (!config.create) {
+        throw FileSystemException('the note does not exist', config.relativePath);
+      }
+    }
+    if (bytes == null) {
+      _note = NoteData(id: config.noteId ?? config.room);
+      return;
+    }
+    final parsed = decodeNoteFile(bytes);
+    _parsed = parsed;
+    _note = parsed.note;
+    _images.addAll(parsed.images);
+  }
+
+  void _start() {
+    final invite = SessionInvite('ws://notation-server', config.secret);
+    final binding = CollabBinding(
+      note: () => _note,
+      change: (f) {
+        f();
+        _dirty();
+      },
+      makeBox: (id) => TextBoxWidgetModel(id: id, position: Offset.zero),
+      saveImage: (id, bytes, ext) {
+        _images[id] = (bytes: bytes, extension: ext);
+        return 'image:$id.$ext';
+      },
+      onNoteField: (f, d) => Replica.applyNoteField(_note, f, d),
+    );
+    _session = CollabSession.host(invite, _transport, binding, name: config.hostName, userId: config.hostUid);
+    // the server has let the guest in already (it is signed in, and holds the secret): nobody here is asked
+    _session.trust = (_) => true;
+  }
+
+  /// The server says a guest [peer] connected (and is signed in).
+  void peerJoined(String peer) {
+    if (_closed) return;
+    final old = _channels.remove(peer);
+    if (old != null) unawaited(old.close());
+    late final BridgeChannel channel;
+    channel = BridgeChannel(
+      peer,
+      onSend: (m) => _events.sendFrame(peer, m),
+      onClosedHere: () {
+        if (identical(_channels[peer], channel)) {
+          _channels.remove(peer);
+          _guestGone();
+        }
+        _events.closePeer(peer, 'closed by the host');
+      },
+    );
+    _channels[peer] = channel;
+    // (the channel leaves the table when the guest's side is gone: see [peerLeft]; a link closed here is taken out above)
+    _transport.connected(channel);
+  }
+
+  /// A message from the guest [peer]; false when there is no such guest.
+  bool frame(String peer, Uint8List bytes) {
+    final c = _channels[peer];
+    if (c == null || _closed) return false;
+    c.deliver(bytes);
+    return true;
+  }
+
+  /// The guest's socket closed.
+  void peerLeft(String peer) {
+    final c = _channels.remove(peer);
+    c?.remoteGone();
+    if (c != null) _guestGone();
+  }
+
+  /// When the last guest has gone the note is written (a moment later: what the guest sent last is still being taken in).
+  void _guestGone() {
+    if (_channels.isNotEmpty || _closed) return;
+    _lastGuestTimer?.cancel();
+    _lastGuestTimer = Timer(const Duration(milliseconds: 100), () {
+      if (_channels.isEmpty && !_closed) unawaited(flush());
+    });
+  }
+
+  void _dirty() {
+    if (_closed) return;
+    final now = clock();
+    _dirtySince ??= now;
+    final waited = now.difference(_dirtySince!);
+    if (_saveTimer != null && waited >= config.saveWithin) return; // it has waited enough: the timer that is set is the one
+    _saveTimer?.cancel();
+    final left = config.saveWithin - waited;
+    _saveTimer = Timer(left < config.saveAfter ? left : config.saveAfter, () => unawaited(flush()));
+  }
+
+  /// Writes the note now if there is something that is not written. Never throws: a failed write is told and tried again at the next
+  /// change.
+  Future<void> flush() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    _writing = _writing.then((_) => _write());
+    return _writing;
+  }
+
+  Future<void> _write() async {
+    if (_dirtySince == null) return;
+    _dirtySince = null;
+    try {
+      final bytes = encode();
+      final file = File(config.path);
+      await file.parent.create(recursive: true);
+      final tmp = File('${config.path}.tmp-$pid-${_tmpCounter++}');
+      try {
+        final handle = await tmp.open(mode: FileMode.write);
+        try {
+          await handle.writeFrom(bytes);
+          await handle.flush();
+        } finally {
+          await handle.close();
+        }
+        await tmp.rename(config.path);
+      } catch (_) {
+        if (tmp.existsSync()) tmp.deleteSync();
+        rethrow;
+      }
+      _events.saved(config.relativePath, bytes.length);
+    } catch (e) {
+      _dirtySince ??= clock(); // it is still not written
+      _events.error('write_failed', 'the note could not be written: $e');
+    }
+  }
+
+  /// The note as a note file. The pages and the strokes of a page are in the order they arrived, which differs between devices: they are put in order of
+  /// their numbers and ids, so that the same note always gives the same file.
+  Uint8List encode() {
+    final original = _note.strokes;
+    _note.strokes = {
+      for (final page in original.keys.toList()..sort()) page: ([...original[page]!]..sort((a, b) => a.id.compareTo(b.id))),
+    };
+    try {
+      final p = _parsed;
+      final now = clock().toUtc();
+      return encodeNoteFile(
+        NoteFileParts(
+          _note,
+          createdAt: p?.createdAt ?? now,
+          updatedAt: now,
+          pdf: p?.pdf,
+          morePdfs: p?.morePdfs ?? const [],
+          themeImage: p?.themeImage,
+          themeExtension: p?.themeExtension ?? 'png',
+          images: {for (final e in _images.entries) e.key: e.value.bytes},
+          imageExtensions: {for (final e in _images.entries) e.key: e.value.extension},
+          documentImages: p?.documentImages ?? const {},
+          ai: p?.ai ?? const [],
+          ink: p?.ink ?? InkReadingParts.none,
+          audio: p?.audio ?? const [],
+          properties: p?.properties ?? const [],
+          study: p?.study ?? const {},
+        ),
+        now: now,
+      );
+    } finally {
+      _note.strokes = original;
+    }
+  }
+
+  /// Raises an error that nobody catches inside the room's zone (for the tests of what a crash does).
+  void crashForTest() => zone.scheduleMicrotask(() => throw StateError('crash for the test'));
+
+  /// Ends the session for everybody, writes the note.
+  Future<void> close() async {
+    if (_closed) return;
+    try {
+      await _session.end();
+    } catch (_) {
+      // (the note is written all the same)
+    }
+    _closed = true;
+    _saveTimer?.cancel();
+    _lastGuestTimer?.cancel();
+    if (!File(config.path).existsSync()) _dirtySince ??= clock(); // (a note that was only made here is kept)
+    await flush();
+    for (final c in List.of(_channels.values)) {
+      c.remoteGone();
+    }
+    _channels.clear();
+    _session.dispose();
+    await _transport.close();
+  }
+}

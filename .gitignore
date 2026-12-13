@@ -4,3 +4,6 @@
 host_worker/build/
 .env
 *.pem
+
+# local development against the app checkout (never committed)
+host_worker/pubspec_overrides.yaml

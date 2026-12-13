@@ -65,3 +65,26 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit
+
+  host_worker:
+    name: Host worker (Dart analyze, test, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: host_worker
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - run: dart pub get
+      - run: dart analyze --fatal-infos
+      - run: dart test
+      # (`dart compile exe` refuses packages with build hooks, sodium has one: `dart build cli` bundles libsodium next to the executable)
+      - run: dart build cli -t bin/host_worker.dart -o build/out
+      - run: ./build/out/bundle/bin/host_worker --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-worker-linux-x64
+          path: host_worker/build/out/bundle
+          if-no-files-found: error
