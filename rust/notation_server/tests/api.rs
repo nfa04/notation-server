@@ -33,6 +33,9 @@ fn test_config(dir: &std::path::Path, url: &str) -> Config {
         rate_ip_per_min: 10_000,
         rate_account_per_min: 10_000,
         max_sockets_per_account: 32,
+        host_worker_bin: None,
+        host_worker_eager: false,
+        host_worker_max_rooms: 8,
     }
 }
 

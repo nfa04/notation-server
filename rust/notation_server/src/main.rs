@@ -10,6 +10,7 @@ use clap::{Parser, Subcommand};
 use notation_server::app::{AppState, router};
 use notation_server::auth::{AuthKey, Mode};
 use notation_server::config::Config;
+use notation_server::worker::ServerSecret;
 use notation_server::{admin, db, fsstore};
 
 #[derive(Parser)]
@@ -203,7 +204,14 @@ async fn serve(pool: sqlx::PgPool, cfg: Config) -> Result<(), AnyError> {
     tokio::fs::create_dir_all(cfg.store_dir()).await?;
     fsstore::clean_tmp(&cfg.tmp_dir()).await;
     let bind = cfg.bind.clone();
-    let app = router(AppState::new(pool, cfg));
+    let secret = ServerSecret::load_or_create(&cfg.data_dir).await?;
+    let eager = cfg.host_worker_eager;
+    let state = AppState::new(pool, cfg).with_server_secret(secret);
+    let workers = std::sync::Arc::clone(&state.workers);
+    if eager {
+        workers.warm_up().await;
+    }
+    let app = router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(address = %bind, "listening");
     axum::serve(
@@ -212,6 +220,7 @@ async fn serve(pool: sqlx::PgPool, cfg: Config) -> Result<(), AnyError> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+    workers.shutdown().await;
     tracing::info!("stopped");
     Ok(())
 }

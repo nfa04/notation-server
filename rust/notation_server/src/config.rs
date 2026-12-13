@@ -16,6 +16,12 @@ pub struct Config {
     pub rate_account_per_min: u32,
     /// Open WebSockets (sync and live rooms) one account may have at once.
     pub max_sockets_per_account: usize,
+    /// The host worker executable (`HOST_WORKER_BIN`); without it transparent rooms are unavailable.
+    pub host_worker_bin: Option<PathBuf>,
+    /// Start the worker at server start (`HOST_WORKER_EAGER=1`) instead of at the first room.
+    pub host_worker_eager: bool,
+    /// Rooms the worker may host at once (`HOST_WORKER_MAX_ROOMS`).
+    pub host_worker_max_rooms: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +56,12 @@ impl Config {
                 .map_err(|_| ConfigError::BadNumber("RATE_ACCOUNT_PER_MIN"))?,
             max_sockets_per_account: usize::try_from(number("MAX_SOCKETS_PER_ACCOUNT", 32)?)
                 .map_err(|_| ConfigError::BadNumber("MAX_SOCKETS_PER_ACCOUNT"))?,
+            host_worker_bin: std::env::var_os("HOST_WORKER_BIN")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            host_worker_eager: number("HOST_WORKER_EAGER", 0)? != 0,
+            host_worker_max_rooms: u32::try_from(number("HOST_WORKER_MAX_ROOMS", 64)?)
+                .map_err(|_| ConfigError::BadNumber("HOST_WORKER_MAX_ROOMS"))?,
         })
     }
 

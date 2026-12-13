@@ -15,6 +15,7 @@ pub mod ratelimit;
 pub mod rooms;
 pub mod routes;
 pub mod storemeta;
+pub mod worker;
 
 /// The edit-format version this server speaks (constant until the host worker exists).
 pub const EDIT_FORMAT_VERSION: u32 = 1;

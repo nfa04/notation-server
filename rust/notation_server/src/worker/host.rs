@@ -1,0 +1,982 @@
+//! The supervisor of the host worker and the registry of the rooms it hosts.
+//!
+//! One worker process serves every transparent room. [`Workers`] starts it when the first room needs
+//! it, checks its `hello` (the edit-format version must equal the server's), restarts it with a
+//! growing delay when it dies, and gives up for a while when it keeps dying. Peers (WebSockets that
+//! the server has admitted) join a room through [`Workers::join`]; their frames reach the worker
+//! only through a [`PeerSession`], which exists only for an admitted peer.
+//!
+//! When the worker dies, every peer is closed with 1013 and the rooms are forgotten; the clients
+//! reconnect, and the first of them opens the room again on the restarted worker from the file the
+//! worker last wrote.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+use super::codec::{self, DEFAULT_MAX_FRAME_BYTES, Message, Read};
+use super::launch::{BoxFuture, Launched, Launcher};
+use crate::ids::{AccountId, StorePath, hex, random_bytes};
+
+/// Tuning of the supervisor (tests shorten the times).
+#[derive(Clone, Debug)]
+pub struct WorkerConfig {
+    pub edit_format_version: u32,
+    pub server_version: &'static str,
+    /// How long a started worker has to say hello.
+    pub hello_timeout: Duration,
+    /// How long opening a room (or waiting for a closing one) may take.
+    pub open_timeout: Duration,
+    /// The delay before the first restart; it doubles with each crash in a row.
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+    /// After this many crashes in a row the worker is not started for `cooldown`.
+    pub max_crashes: u32,
+    pub cooldown: Duration,
+    /// A worker that ran this long was healthy: the crash count starts again.
+    pub stable_after: Duration,
+    /// The largest frame accepted from the worker.
+    pub max_frame: usize,
+    /// Messages waiting to be written to the worker.
+    pub queue_to_worker: usize,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            edit_format_version: crate::EDIT_FORMAT_VERSION,
+            server_version: env!("CARGO_PKG_VERSION"),
+            hello_timeout: Duration::from_secs(10),
+            open_timeout: Duration::from_secs(30),
+            backoff_base: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+            max_crashes: 5,
+            cooldown: Duration::from_secs(300),
+            stable_after: Duration::from_secs(60),
+            max_frame: DEFAULT_MAX_FRAME_BYTES,
+            queue_to_worker: 1024,
+        }
+    }
+}
+
+/// A note the worker has written.
+#[derive(Clone, Debug)]
+pub struct SavedEvent {
+    pub account: AccountId,
+    pub path: StorePath,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedOutcome {
+    Recorded,
+    /// The write could not be accounted (over the quota or the file size limit): the room is ended.
+    Refused,
+    /// The database failed; nothing more can be done here.
+    Failed,
+}
+
+pub type SavedFn = Arc<dyn Fn(SavedEvent) -> BoxFuture<'static, SavedOutcome> + Send + Sync>;
+
+/// Why no room can be offered right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    NotConfigured,
+    VersionMismatch,
+    CrashedTooOften,
+    Restarting,
+    StartFailed,
+    OpenTimeout,
+    NoServerSecret,
+}
+
+impl Unavailable {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotConfigured => "the host worker is not configured on this server",
+            Self::VersionMismatch => "the host worker does not match this server's edit format",
+            Self::CrashedTooOften => "the host worker keeps crashing; try again later",
+            Self::Restarting => "the host worker is restarting; try again in a moment",
+            Self::StartFailed => "the host worker could not be started",
+            Self::OpenTimeout => "the host worker did not open the room in time",
+            Self::NoServerSecret => "the server has no room secret",
+        }
+    }
+}
+
+/// Why joining a room failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinError {
+    Unavailable(Unavailable),
+    /// The room already has the most peers it may have.
+    RoomFull,
+    /// The worker refused the note (`bad_note`, `note_unreadable`, ...); the code is the worker's.
+    Note(&'static str),
+    /// The worker is at its room limit.
+    Busy,
+    /// The path is too long for the worker.
+    BadPath,
+}
+
+impl From<Unavailable> for JoinError {
+    fn from(u: Unavailable) -> Self {
+        Self::Unavailable(u)
+    }
+}
+
+/// What a room is opened from.
+pub struct JoinRequest {
+    pub account: AccountId,
+    pub path: StorePath,
+    pub secret: [u8; 32],
+    pub create: bool,
+    pub note_id: Option<String>,
+    pub host_name: String,
+    pub host_uid: String,
+    pub max_peers: usize,
+    /// Frames a peer may have waiting before it is closed as too slow.
+    pub queue: usize,
+}
+
+/// What the worker (or the supervisor) tells a peer to do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeerOut {
+    Frame(Vec<u8>),
+    Close { code: u16, reason: &'static str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoomState {
+    Opening,
+    Open,
+    Closing,
+    /// Removed from the registry.
+    Gone,
+    Failed(JoinError),
+}
+
+struct PeerSlot {
+    tx: mpsc::Sender<PeerOut>,
+    kick: CancellationToken,
+}
+
+struct Room {
+    account: AccountId,
+    path: StorePath,
+    state: watch::Sender<RoomState>,
+    peers: HashMap<String, PeerSlot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Not started yet (or never needed).
+    Idle,
+    Ready,
+    Down,
+    /// The worker's edit format differs: never used (until the server restarts).
+    Refused,
+    /// No worker binary configured.
+    Off,
+}
+
+struct State {
+    phase: Phase,
+    generation: u64,
+    tx: Option<mpsc::Sender<Message>>,
+    crashes: u32,
+    retry_at: Option<Instant>,
+    ready_since: Option<Instant>,
+    stopping: bool,
+    rooms: HashMap<String, Room>,
+}
+
+pub struct Workers {
+    cfg: WorkerConfig,
+    launcher: Option<Arc<dyn Launcher>>,
+    saved: SavedFn,
+    state: Mutex<State>,
+    start_lock: tokio::sync::Mutex<()>,
+}
+
+/// `<account>:<24 hex digits of SHA-256(path)>`: matches the worker's id grammar.
+fn room_id(account: AccountId, path: &StorePath) -> String {
+    let digest = Sha256::digest(path.as_str().as_bytes());
+    format!("{account}:{}", &hex(&digest)[..24])
+}
+
+fn lock_state(m: &Mutex<State>) -> MutexGuard<'_, State> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sends messages in order without waiting; what does not fit goes out from a task.
+fn post(tx: mpsc::Sender<Message>, msgs: Vec<Message>) {
+    let mut it = msgs.into_iter();
+    while let Some(m) = it.next() {
+        match tx.try_send(m) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(m)) => {
+                let rest: Vec<Message> = std::iter::once(m).chain(it).collect();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        for m in rest {
+                            if tx.send(m).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+        }
+    }
+}
+
+fn room_msg(kind: &str, room: &str) -> Message {
+    Message::new(kind, json!({ "room": room }), Vec::new())
+}
+
+fn peer_msg(kind: &str, room: &str, peer: &str) -> Message {
+    Message::new(kind, json!({ "room": room, "peer": peer }), Vec::new())
+}
+
+/// Tells a peer to close; when its queue is full it is kicked instead (it closes as too slow).
+fn tell_close(slot: &PeerSlot, code: u16, reason: &'static str) {
+    if slot.tx.try_send(PeerOut::Close { code, reason }).is_err() {
+        slot.kick.cancel();
+    }
+}
+
+impl Workers {
+    /// A supervisor that starts workers with `launcher`; None means no worker is configured.
+    pub fn new(
+        cfg: WorkerConfig,
+        launcher: Option<Arc<dyn Launcher>>,
+        saved: SavedFn,
+    ) -> Arc<Self> {
+        let phase = if launcher.is_some() {
+            Phase::Idle
+        } else {
+            Phase::Off
+        };
+        Arc::new(Self {
+            cfg,
+            launcher,
+            saved,
+            state: Mutex::new(State {
+                phase,
+                generation: 0,
+                tx: None,
+                crashes: 0,
+                retry_at: None,
+                ready_since: None,
+                stopping: false,
+                rooms: HashMap::new(),
+            }),
+            start_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Whether a room could be offered now or soon: a worker is configured, not refused for its
+    /// version and not benched for crashing. (This is what `/api/info` advertises.)
+    pub fn availability(&self) -> Result<(), Unavailable> {
+        let s = lock_state(&self.state);
+        if s.stopping {
+            return Err(Unavailable::Restarting);
+        }
+        match s.phase {
+            Phase::Off => Err(Unavailable::NotConfigured),
+            Phase::Refused => Err(Unavailable::VersionMismatch),
+            Phase::Idle | Phase::Ready => Ok(()),
+            Phase::Down => {
+                let benched = s.crashes >= self.cfg.max_crashes
+                    && s.retry_at.is_some_and(|t| t > Instant::now());
+                if benched {
+                    Err(Unavailable::CrashedTooOften)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    pub fn usable(&self) -> bool {
+        self.availability().is_ok()
+    }
+
+    /// Starts the worker now (so its version is known before the first room), if one is configured.
+    pub async fn warm_up(self: &Arc<Self>) {
+        if let Err(e) = self.ensure_ready().await {
+            tracing::warn!(reason = ?e, "the host worker is not usable");
+        }
+    }
+
+    /// Whether a room is open (or opening, or closing) for exactly this note.
+    pub fn is_open(&self, account: AccountId, path: &StorePath) -> bool {
+        let s = lock_state(&self.state);
+        s.rooms
+            .values()
+            .any(|r| r.account == account && r.path == *path)
+    }
+
+    /// Whether a room is open for this note or for any note below it (if `path` is a directory).
+    pub fn is_open_within(&self, account: AccountId, path: &StorePath) -> bool {
+        let s = lock_state(&self.state);
+        s.rooms
+            .values()
+            .any(|r| r.account == account && path.contains(&r.path))
+    }
+
+    pub fn room_count(&self) -> usize {
+        lock_state(&self.state).rooms.len()
+    }
+
+    pub fn peer_count(&self, account: AccountId, path: &StorePath) -> usize {
+        let id = room_id(account, path);
+        lock_state(&self.state)
+            .rooms
+            .get(&id)
+            .map_or(0, |r| r.peers.len())
+    }
+
+    fn check(&self) -> Result<Option<(mpsc::Sender<Message>, u64)>, Unavailable> {
+        let s = lock_state(&self.state);
+        if s.stopping {
+            return Err(Unavailable::Restarting);
+        }
+        match s.phase {
+            Phase::Off => Err(Unavailable::NotConfigured),
+            Phase::Refused => Err(Unavailable::VersionMismatch),
+            Phase::Ready => match &s.tx {
+                Some(tx) => Ok(Some((tx.clone(), s.generation))),
+                None => Err(Unavailable::Restarting),
+            },
+            Phase::Idle => Ok(None),
+            Phase::Down => match s.retry_at {
+                Some(t) if t > Instant::now() => {
+                    if s.crashes >= self.cfg.max_crashes {
+                        Err(Unavailable::CrashedTooOften)
+                    } else {
+                        Err(Unavailable::Restarting)
+                    }
+                }
+                _ => Ok(None),
+            },
+        }
+    }
+
+    async fn ensure_ready(self: &Arc<Self>) -> Result<(mpsc::Sender<Message>, u64), Unavailable> {
+        if let Some(ready) = self.check()? {
+            return Ok(ready);
+        }
+        let _one_at_a_time = self.start_lock.lock().await;
+        if let Some(ready) = self.check()? {
+            return Ok(ready);
+        }
+        self.start().await
+    }
+
+    /// Records a failed start or an exit: the delay before the next start.
+    fn mark_down(&self, s: &mut State) {
+        if s.ready_since
+            .take()
+            .is_some_and(|t| t.elapsed() >= self.cfg.stable_after)
+        {
+            s.crashes = 0;
+        }
+        s.crashes = s.crashes.saturating_add(1);
+        let wait = if s.crashes >= self.cfg.max_crashes {
+            self.cfg.cooldown
+        } else {
+            let shift = (s.crashes - 1).min(16);
+            self.cfg
+                .backoff_base
+                .saturating_mul(1u32 << shift)
+                .min(self.cfg.backoff_max)
+        };
+        s.retry_at = Some(Instant::now() + wait);
+        s.phase = Phase::Down;
+        s.tx = None;
+    }
+
+    async fn start(self: &Arc<Self>) -> Result<(mpsc::Sender<Message>, u64), Unavailable> {
+        let Some(launcher) = &self.launcher else {
+            return Err(Unavailable::NotConfigured);
+        };
+        let failed = |this: &Self| {
+            let mut s = lock_state(&this.state);
+            this.mark_down(&mut s);
+            Unavailable::StartFailed
+        };
+        let Ok(Launched {
+            mut reader,
+            writer,
+            guard,
+        }) = launcher.launch().await
+        else {
+            tracing::error!("the host worker could not be launched");
+            return Err(failed(self.as_ref()));
+        };
+        let hello = timeout(self.cfg.hello_timeout, async {
+            match codec::read_message(&mut reader, self.cfg.max_frame).await {
+                Ok(Read::Message(m)) if m.kind() == "hello" => Some(m),
+                _ => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(hello) = hello else {
+            tracing::error!("the host worker did not say hello");
+            return Err(failed(self.as_ref()));
+        };
+        let theirs = hello.number("edit_format_version");
+        if theirs != Some(u64::from(self.cfg.edit_format_version)) {
+            tracing::error!(
+                worker = ?theirs,
+                server = self.cfg.edit_format_version,
+                "the host worker's edit format differs from the server's: it is not used"
+            );
+            lock_state(&self.state).phase = Phase::Refused;
+            return Err(Unavailable::VersionMismatch);
+        }
+        let (tx, rx) = mpsc::channel::<Message>(self.cfg.queue_to_worker);
+        let generation = {
+            let mut s = lock_state(&self.state);
+            s.generation += 1;
+            s.phase = Phase::Ready;
+            s.tx = Some(tx.clone());
+            s.ready_since = Some(Instant::now());
+            s.retry_at = None;
+            s.generation
+        };
+        let greeting = Message::new(
+            "hello",
+            json!({
+                "protocol": codec::PROTOCOL_VERSION,
+                "server_version": self.cfg.server_version,
+            }),
+            Vec::new(),
+        );
+        post(tx.clone(), vec![greeting]);
+        let dead = CancellationToken::new();
+        tokio::spawn(write_loop(rx, writer, dead.clone()));
+        tokio::spawn(Arc::clone(self).read_loop(reader, guard, generation, dead));
+        Ok((tx, generation))
+    }
+
+    async fn read_loop(
+        self: Arc<Self>,
+        mut reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        guard: Box<dyn Send>,
+        generation: u64,
+        dead: CancellationToken,
+    ) {
+        let (saved_tx, mut saved_rx) = mpsc::unbounded_channel::<SavedEvent>();
+        let me = Arc::clone(&self);
+        tokio::spawn(async move {
+            while let Some(ev) = saved_rx.recv().await {
+                let (account, path) = (ev.account, ev.path.clone());
+                if (me.saved)(ev).await == SavedOutcome::Refused {
+                    me.refuse(generation, account, &path);
+                }
+            }
+        });
+        loop {
+            let next = tokio::select! {
+                n = codec::read_message(&mut reader, self.cfg.max_frame) => n,
+                () = dead.cancelled() => break,
+            };
+            match next {
+                Ok(Read::Message(m)) => {
+                    if m.kind() == "bye" {
+                        break;
+                    }
+                    self.dispatch(generation, m, &saved_tx);
+                }
+                Ok(Read::Dropped(why)) => {
+                    tracing::warn!(?why, "a frame from the host worker was dropped");
+                }
+                Ok(Read::End) | Err(_) => break,
+            }
+        }
+        dead.cancel();
+        drop(guard);
+        self.worker_exited(generation);
+    }
+
+    fn dispatch(&self, generation: u64, m: Message, saved: &mpsc::UnboundedSender<SavedEvent>) {
+        let room = m.str("room").unwrap_or("").to_owned();
+        let peer = m.str("peer").unwrap_or("").to_owned();
+        match m.kind() {
+            "room_opened" => self.room_opened(generation, &room),
+            "frame" => self.deliver(generation, &room, &peer, m.body),
+            "close_peer" => {
+                let reason = m.str("reason").unwrap_or("");
+                let (code, why) = if reason.contains("full") {
+                    (1013, "room full")
+                } else {
+                    (1001, "closed by the host")
+                };
+                self.close_peer(generation, &room, &peer, code, why);
+            }
+            "saved" => {
+                let found = {
+                    let s = lock_state(&self.state);
+                    s.rooms.get(&room).map(|r| (r.account, r.path.clone()))
+                };
+                let located = found.or_else(|| locate(m.str("path")?));
+                if let Some((account, path)) = located {
+                    let size = m.number("size").unwrap_or(0);
+                    let _ = saved.send(SavedEvent {
+                        account,
+                        path,
+                        size,
+                    });
+                }
+            }
+            "room_closed" => self.room_closed(generation, &room),
+            "error" => self.worker_error(generation, &m, &room),
+            _ => {}
+        }
+    }
+
+    fn room_opened(&self, generation: u64, room: &str) {
+        let mut s = lock_state(&self.state);
+        if s.generation != generation {
+            return;
+        }
+        let tx = s.tx.clone();
+        let Some(r) = s.rooms.get_mut(room) else {
+            return;
+        };
+        if *r.state.borrow() != RoomState::Opening {
+            return;
+        }
+        if r.peers.is_empty() {
+            // Everybody gave up while it opened: close it again.
+            r.state.send_replace(RoomState::Closing);
+            if let Some(tx) = tx {
+                post(tx, vec![room_msg("close_room", room)]);
+            }
+        } else {
+            r.state.send_replace(RoomState::Open);
+        }
+    }
+
+    fn deliver(&self, generation: u64, room: &str, peer: &str, body: Vec<u8>) {
+        let s = lock_state(&self.state);
+        if s.generation != generation {
+            return;
+        }
+        let Some(slot) = s.rooms.get(room).and_then(|r| r.peers.get(peer)) else {
+            return;
+        };
+        if slot.tx.try_send(PeerOut::Frame(body)).is_err() {
+            // Too far behind: it is closed (as too slow) and the others never wait for it.
+            slot.kick.cancel();
+        }
+    }
+
+    fn close_peer(&self, generation: u64, room: &str, peer: &str, code: u16, why: &'static str) {
+        let s = lock_state(&self.state);
+        if s.generation != generation {
+            return;
+        }
+        if let Some(slot) = s.rooms.get(room).and_then(|r| r.peers.get(peer)) {
+            tell_close(slot, code, why);
+        }
+    }
+
+    fn room_closed(&self, generation: u64, room: &str) {
+        let mut s = lock_state(&self.state);
+        if s.generation != generation {
+            return;
+        }
+        if let Some(r) = s.rooms.remove(room) {
+            for slot in r.peers.values() {
+                tell_close(slot, 1013, "room closed");
+            }
+            r.state.send_replace(RoomState::Gone);
+        }
+    }
+
+    fn worker_error(&self, generation: u64, m: &Message, room: &str) {
+        let code = m.str("code").unwrap_or("");
+        if room.is_empty() || m.str("peer").is_some_and(|p| !p.is_empty()) {
+            tracing::debug!(code, "the host worker reported an error for a peer");
+            return;
+        }
+        let mut s = lock_state(&self.state);
+        if s.generation != generation {
+            return;
+        }
+        let Some(r) = s.rooms.get(room) else {
+            return;
+        };
+        let state = *r.state.borrow();
+        if state == RoomState::Opening {
+            let failure = match code {
+                "bad_note" => JoinError::Note("bad_note"),
+                "note_unreadable" => JoinError::Note("note_unreadable"),
+                "too_many_rooms" => JoinError::Busy,
+                "bad_path" | "bad_secret" => JoinError::Note("bad_note"),
+                _ => JoinError::Note("open_failed"),
+            };
+            tracing::warn!(code, "the host worker could not open a room");
+            if let Some(r) = s.rooms.remove(room) {
+                r.state.send_replace(RoomState::Failed(failure));
+            }
+        } else if code == "room_crashed" {
+            tracing::warn!("a room crashed in the host worker");
+            if let Some(r) = s.rooms.remove(room) {
+                for slot in r.peers.values() {
+                    tell_close(slot, 1013, "room crashed");
+                }
+                r.state.send_replace(RoomState::Gone);
+            }
+        } else {
+            tracing::debug!(code, "the host worker reported an error for a room");
+        }
+    }
+
+    /// A write that cannot be accounted for ends its room: the peers are closed with 1008.
+    fn refuse(&self, generation: u64, account: AccountId, path: &StorePath) {
+        let id = room_id(account, path);
+        let mut s = lock_state(&self.state);
+        if s.generation != generation {
+            return;
+        }
+        let tx = s.tx.clone();
+        let Some(r) = s.rooms.get_mut(&id) else {
+            return;
+        };
+        for slot in r.peers.values() {
+            tell_close(slot, 1008, "quota exceeded");
+        }
+        if *r.state.borrow() != RoomState::Closing {
+            r.state.send_replace(RoomState::Closing);
+            if let Some(tx) = tx {
+                post(tx, vec![room_msg("close_room", &id)]);
+            }
+        }
+    }
+
+    fn worker_exited(&self, generation: u64) {
+        let mut s = lock_state(&self.state);
+        if s.generation != generation || s.phase != Phase::Ready {
+            return;
+        }
+        if s.stopping {
+            s.phase = Phase::Idle;
+            s.tx = None;
+        } else {
+            tracing::error!("the host worker exited; its rooms are closed");
+            self.mark_down(&mut s);
+        }
+        for r in std::mem::take(&mut s.rooms).into_values() {
+            for slot in r.peers.values() {
+                tell_close(slot, 1013, "host restarting");
+            }
+            r.state.send_replace(RoomState::Failed(JoinError::Unavailable(
+                Unavailable::Restarting,
+            )));
+        }
+    }
+
+    /// Asks the worker to write every room and exit, and waits a little for it.
+    pub async fn shutdown(&self) {
+        let tx = {
+            let mut s = lock_state(&self.state);
+            s.stopping = true;
+            s.tx.clone()
+        };
+        let Some(tx) = tx else {
+            return;
+        };
+        let _ = tx
+            .send(Message::new("shutdown", json!({}), Vec::new()))
+            .await;
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && lock_state(&self.state).phase == Phase::Ready {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Takes a place in the room of this note, opening the room on the worker if this is the first.
+    /// The caller has authenticated the peer and checked its access to `req.path`.
+    pub async fn join(self: &Arc<Self>, req: JoinRequest) -> Result<PeerSession, JoinError> {
+        let relative = format!("{}/{}", req.account, req.path);
+        if relative.len() > 1024 {
+            return Err(JoinError::BadPath);
+        }
+        let room = room_id(req.account, &req.path);
+        for _ in 0..4 {
+            let (tx, generation) = self.ensure_ready().await?;
+            let peer = hex(&random_bytes::<8>().map_err(|_| Unavailable::StartFailed)?);
+            let (peer_tx, peer_rx) = mpsc::channel(req.queue.max(1));
+            let kick = CancellationToken::new();
+            let slot = PeerSlot {
+                tx: peer_tx,
+                kick: kick.clone(),
+            };
+            enum Role {
+                Opener(watch::Receiver<RoomState>),
+                Joiner(watch::Receiver<RoomState>),
+                WaitClosed(watch::Receiver<RoomState>),
+                Restarted,
+            }
+            let role = {
+                let mut s = lock_state(&self.state);
+                if s.generation != generation || s.phase != Phase::Ready {
+                    Role::Restarted
+                } else {
+                    match s.rooms.get_mut(&room) {
+                        None => {
+                            let (state, rx) = watch::channel(RoomState::Opening);
+                            let mut peers = HashMap::new();
+                            peers.insert(peer.clone(), slot);
+                            s.rooms.insert(
+                                room.clone(),
+                                Room {
+                                    account: req.account,
+                                    path: req.path.clone(),
+                                    state,
+                                    peers,
+                                },
+                            );
+                            Role::Opener(rx)
+                        }
+                        Some(r) => {
+                            let current = *r.state.borrow();
+                            if current == RoomState::Closing {
+                                Role::WaitClosed(r.state.subscribe())
+                            } else if r.peers.len() >= req.max_peers {
+                                return Err(JoinError::RoomFull);
+                            } else {
+                                r.peers.insert(peer.clone(), slot);
+                                Role::Joiner(r.state.subscribe())
+                            }
+                        }
+                    }
+                }
+            };
+            let (mut watcher, opener) = match role {
+                Role::Restarted => continue,
+                Role::WaitClosed(mut rx) => {
+                    let waited = timeout(
+                        self.cfg.open_timeout,
+                        rx.wait_for(|s| matches!(s, RoomState::Gone | RoomState::Failed(_))),
+                    )
+                    .await;
+                    if waited.is_err() {
+                        self.abandon(generation, &room);
+                    }
+                    continue;
+                }
+                Role::Opener(rx) => (rx, true),
+                Role::Joiner(rx) => (rx, false),
+            };
+            // From here on the peer is registered: dropping the session unregisters it.
+            let session = PeerSession {
+                host: Arc::clone(self),
+                room: room.clone(),
+                peer: peer.clone(),
+                generation,
+                rx: peer_rx,
+                kick,
+            };
+            if opener {
+                let mut header = json!({
+                    "room": room,
+                    "path": relative,
+                    "secret": base64_url(&req.secret),
+                    "create": req.create,
+                    "host_name": req.host_name,
+                    "host_uid": req.host_uid,
+                });
+                if let (Some(id), Some(obj)) = (&req.note_id, header.as_object_mut()) {
+                    obj.insert("note_id".into(), json!(id));
+                }
+                let open = Message::new("open_room", header, Vec::new());
+                if tx.send(open).await.is_err() {
+                    return Err(Unavailable::Restarting.into());
+                }
+            }
+            let outcome = timeout(
+                self.cfg.open_timeout,
+                watcher.wait_for(|s| *s != RoomState::Opening),
+            )
+            .await;
+            let state = match outcome {
+                Ok(Ok(s)) => *s,
+                Ok(Err(_)) => RoomState::Gone,
+                Err(_) => {
+                    self.abandon(generation, &room);
+                    return Err(Unavailable::OpenTimeout.into());
+                }
+            };
+            match state {
+                RoomState::Open => {}
+                RoomState::Failed(e) => return Err(e),
+                RoomState::Gone | RoomState::Closing | RoomState::Opening => {
+                    // The room went away while we waited (a crash, or the last peer left): again.
+                    drop(session);
+                    continue;
+                }
+            }
+            post(tx, vec![peer_msg("peer_joined", &room, &peer)]);
+            return Ok(session);
+        }
+        Err(Unavailable::Restarting.into())
+    }
+
+    /// Forgets a room that did not answer in time and tells the worker to drop it.
+    fn abandon(&self, generation: u64, room: &str) {
+        let mut s = lock_state(&self.state);
+        if s.generation != generation {
+            return;
+        }
+        let tx = s.tx.clone();
+        if let Some(r) = s.rooms.remove(room) {
+            for slot in r.peers.values() {
+                tell_close(slot, 1013, "room did not open");
+            }
+            r.state.send_replace(RoomState::Gone);
+            if let Some(tx) = tx {
+                post(tx, vec![room_msg("close_room", room)]);
+            }
+        }
+    }
+
+    fn peer_gone(&self, generation: u64, room: &str, peer: &str) {
+        let mut s = lock_state(&self.state);
+        if s.generation != generation {
+            return;
+        }
+        let tx = s.tx.clone();
+        let Some(r) = s.rooms.get_mut(room) else {
+            return;
+        };
+        if r.peers.remove(peer).is_none() {
+            return;
+        }
+        let state = *r.state.borrow();
+        let mut out = vec![peer_msg("peer_left", room, peer)];
+        if r.peers.is_empty() && state == RoomState::Open {
+            r.state.send_replace(RoomState::Closing);
+            out.push(room_msg("close_room", room));
+        }
+        if let Some(tx) = tx
+            && state != RoomState::Opening
+        {
+            post(tx, out);
+        }
+    }
+
+    fn frame_target(
+        &self,
+        generation: u64,
+        room: &str,
+        peer: &str,
+    ) -> Option<mpsc::Sender<Message>> {
+        let s = lock_state(&self.state);
+        if s.generation != generation {
+            return None;
+        }
+        let r = s.rooms.get(room)?;
+        if *r.state.borrow() != RoomState::Open || !r.peers.contains_key(peer) {
+            return None;
+        }
+        s.tx.clone()
+    }
+}
+
+/// The note a `saved` message for a closed room names: `<account uuid>/<path>`.
+fn locate(relative: &str) -> Option<(AccountId, StorePath)> {
+    let (account, path) = relative.split_once('/')?;
+    let account = AccountId::from_uuid(uuid::Uuid::parse_str(account).ok()?);
+    Some((account, StorePath::parse(path).ok()?))
+}
+
+fn base64_url(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+async fn write_loop(
+    mut rx: mpsc::Receiver<Message>,
+    mut writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    dead: CancellationToken,
+) {
+    loop {
+        let msg = tokio::select! {
+            m = rx.recv() => m,
+            () = dead.cancelled() => None,
+        };
+        let Some(msg) = msg else {
+            break;
+        };
+        if codec::write_message(&mut writer, &msg).await.is_err() {
+            // The worker is gone; the reader notices and restarts.
+            dead.cancel();
+            break;
+        }
+    }
+}
+
+/// An admitted peer's place in a room. Frames go to the worker through it; dropping it leaves the
+/// room (the last peer leaving closes the room on the worker, which then writes the note).
+pub struct PeerSession {
+    host: Arc<Workers>,
+    room: String,
+    peer: String,
+    generation: u64,
+    rx: mpsc::Receiver<PeerOut>,
+    kick: CancellationToken,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// The room or the worker is gone.
+    Gone,
+}
+
+impl PeerSession {
+    /// The next thing to do for this peer; None when the room is gone.
+    pub async fn recv(&mut self) -> Option<PeerOut> {
+        self.rx.recv().await
+    }
+
+    /// Cancelled when the peer fell too far behind and has to be closed.
+    pub fn kicked(&self) -> CancellationToken {
+        self.kick.clone()
+    }
+
+    /// Passes one sealed session message from this peer to the worker.
+    pub async fn send(&self, body: Vec<u8>) -> Result<(), SendError> {
+        let tx = self
+            .host
+            .frame_target(self.generation, &self.room, &self.peer)
+            .ok_or(SendError::Gone)?;
+        let msg = Message::new(
+            "frame",
+            json!({ "room": self.room, "peer": self.peer }),
+            body,
+        );
+        tx.send(msg).await.map_err(|_| SendError::Gone)
+    }
+}
+
+impl Drop for PeerSession {
+    fn drop(&mut self) {
+        self.host
+            .peer_gone(self.generation, &self.room, &self.peer);
+    }
+}

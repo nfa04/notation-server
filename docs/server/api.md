@@ -101,6 +101,11 @@ Body: the bytes. Replaces the file atomically, making the directories on the way
   path is a directory.
 - 413 over the file size limit (also checked while streaming, whatever `Content-Length` says),
   507 over the quota.
+- 409 `room_open` when a transparent live room is open for that note (see below): while a room is
+  open the host worker owns the file, and a store write would be silently overwritten by its next
+  save. The same 409 answers a `DELETE` or a `move` that touches the note (or a directory around
+  it). Retry after the last peer has left (the room closes at once, the note is written, then the
+  store is free again).
 
 ### `DELETE /api/store/file/{path}`
 Removes the file, or the directory with everything below it. 204, also when there is nothing
@@ -160,6 +165,91 @@ and no WebSocket. Text frames go to every other device, unchanged; `ping` is ans
 `{"s":"ice"}` is answered like above. A device that sent nothing (not even a protocol pong) for 90 s
 is closed. No `left` notice, as in the reference servers.
 
+## Transparent live rooms (WebSocket)
+
+For **transparent** accounts only (the server can read their notes; see security.md). The server
+is the session host: the host worker (`host_worker/`, the app's own host code) hosts one headless
+session per open note, and this server only authenticates peers and carries frames. `/api/info`
+lists `transparent_rooms` in `features` only while a worker is usable (configured, same
+`edit_format_version`, not benched for crashing).
+
+Version 1 admits only the **owner's own devices**: the room is keyed by the account and the note's
+path in that account's store; sharing between accounts is a later phase.
+
+### `GET /api/room/{path}` (WebSocket)
+
+`{path}` is a store path of a note of the caller's account (`notes/a.uninote`, percent-encoded as
+in any URL; it goes through `StorePath` like every store path). Token: as for the other rooms
+(`Authorization: Bearer`, or the `notation-token.<token>` subprotocol, echoed back).
+Checks, in this order (all before the upgrade, as plain HTTP answers):
+
+| | |
+|---|---|
+| not a WebSocket upgrade | 404 |
+| no/bad/revoked token | 401 |
+| account is blind | 409 `blind_account` |
+| bad path (`..`, absolute, empty segment, ...), bad `note_id` | 400 `bad_path`, `bad_note_id` |
+| no worker, wrong edit format, benched after crashes, restarting, server has no room secret | 503 `host_unavailable` (the message says which). A blind-mode relay fallback comes in phase 3 |
+| no such note (and no `create=1`) | 404 |
+| account has no quota left | 507 `quota_exceeded` |
+| the worker refuses the note (unreadable, not a note) | 422 `bad_note`, `note_unreadable`, `open_failed` |
+| 32 sockets of the account open already (all rooms together), room has 8 peers, worker at its room limit | 429 |
+
+Query: `create=1` makes an empty note when there is none (the worker writes it when the room
+closes), `note_id=<id>` is its id (`[A-Za-z0-9._:-]{1,128}`). The first peer opens the room on the
+worker; later peers of the same note join it.
+
+**Frames.** One session message per **binary** WebSocket frame, both ways (the app's `PeerChannel`
+carries `Uint8List` messages), sealed with keys derived from the room secret; the server never
+interprets them. A text frame, a binary frame over 1 MiB, or more than 200 frames in a second
+closes the connection with 1008. Protocol-level pings every 25 s; a peer that sends nothing (not
+even a pong) for 90 s is closed with 1001. A peer with 256 frames waiting is too slow: closed with
+1013. Frames reach the worker only after this admission.
+
+**Close codes from the server:** 1008 policy (above, or a write that exceeded the quota/file size
+limit: the room is ended), 1013 try again (worker crashed or restarting, room closed, host ended
+the room, too slow), 1001 going away (idle, or the host ended that peer's link), normal close
+when the client closes.
+
+**Life of a room.** First peer: `open_room` (path `<account_id>/<path>` relative to the worker's
+root, `create`, `note_id`, `host_name` = username, `host_uid` = `server:<account_id>`, the room
+secret), then `peer_joined`. Each later peer: `peer_joined`. A peer leaving: `peer_left`; the last
+one also `close_room`; the worker writes the note and answers `saved`, then `room_closed`. After
+each `saved` (also the debounced saves while peers are in) the server hashes the file and updates
+its size, ETag and the quota use in PostgreSQL in one transaction that locks the account row, so
+the store API sees the new file. A write that would exceed the quota or `MAX_FILE_BYTES` is not
+recorded and ends the room (peers closed with 1008, nothing sensitive logged); the bytes the worker
+had already written stay on disk ahead of the metadata until the next successful save (the same
+caveat as a failed database write after a store `PUT`).
+
+**Worker crash.** All peers are closed with 1013 and the rooms forgotten; the worker restarts with
+a growing delay (1 s, 2 s, ... up to 60 s). Clients reconnect; the first one opens the room again
+from the last file the worker wrote. Within the delay the endpoint answers 503; after 5 crashes in
+a row the worker is benched for 5 minutes (`/api/info` stops listing `transparent_rooms`).
+Sessions do not resume across a restart (the worker holds the live state).
+
+### `GET /api/room-invite?path=<path>`
+
+What a device of the owner needs to join the room of a note. Header token only. Same checks as
+above (409 `blind_account`, 400 `bad_path`, 503 `host_unavailable`, 404 when the note does not
+exist). Answer:
+
+```json
+{
+  "path": "notes/a.uninote",
+  "secret": "<32 bytes, URL-safe base64 without padding>",
+  "room_path": "/api/room/notes/a.uninote",
+  "frames": "binary",
+  "token_subprotocol_prefix": "notation-token."
+}
+```
+
+`secret` is the session secret of the app's `SessionInvite` (32 bytes; the app derives the
+message keys from it with HKDF as for any invite). The client builds the WebSocket address as
+`wss://<server>` + `room_path`. The secret is
+`HMAC-SHA256(server_secret, "<account_id>|<path>")`: stable for a note (so every device of the
+owner, and the server after a restart, get the same one) and different per note and per account.
+
 ### Limits (both)
 
 | | |
@@ -183,6 +273,13 @@ last `X-Forwarded-For` entry.
 `DATABASE_URL` (required), `DATA_DIR` (default `data`), `BIND` (default `127.0.0.1:8080`),
 `MAX_FILE_BYTES` (64 MiB), `DEFAULT_QUOTA_BYTES` (5 GiB), `TRUST_PROXY`, `RATE_IP_PER_MIN`,
 `RATE_ACCOUNT_PER_MIN`, `MAX_SOCKETS_PER_ACCOUNT` (32). Migrations run at start.
+
+Host worker: `HOST_WORKER_BIN` (path of the `host_worker` executable; without it transparent rooms
+answer 503 and are not listed in `/api/info`), `HOST_WORKER_EAGER=1` (start it at server start so
+a version mismatch shows in `/api/info` at once, instead of at the first room),
+`HOST_WORKER_MAX_ROOMS` (64). The worker is started as `host_worker --root <DATA_DIR>/store
+--max-rooms N`. `DATA_DIR/server_secret` (32 random bytes, mode 0600, made on first start) is the
+secret the room secrets are derived from; back it up with `DATA_DIR`.
 
 ## Admin commands
 

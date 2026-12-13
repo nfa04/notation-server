@@ -27,6 +27,11 @@ pub enum ApiError {
     QuotaExceeded,
     #[error("rate limited")]
     RateLimited { retry_after_secs: u64 },
+    #[error("unprocessable: {0}")]
+    Unprocessable(&'static str),
+    /// The live host (worker) cannot take the room; the text says why.
+    #[error("{0}")]
+    HostUnavailable(&'static str),
     #[error("internal error")]
     Internal,
 }
@@ -44,6 +49,8 @@ impl ApiError {
             Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"),
             Self::QuotaExceeded => (StatusCode::INSUFFICIENT_STORAGE, "quota_exceeded"),
             Self::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            Self::Unprocessable(code) => (StatusCode::UNPROCESSABLE_ENTITY, code),
+            Self::HostUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "host_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }

@@ -112,7 +112,7 @@ async fn lock_account(conn: &mut PgConnection, id: Uuid) -> Result<i64, ApiError
 }
 
 /// Fails with a conflict when a directory on the way to `path` is a file, or `path` is a directory.
-async fn check_shape(
+pub(crate) async fn check_shape(
     conn: &mut PgConnection,
     account: Uuid,
     path: &StorePath,
@@ -235,6 +235,10 @@ async fn write(
 ) -> Result<Response, ApiError> {
     let path = parse_path(&p)?;
     let pre = precondition(&headers);
+    // A note with a live room is written by the host worker; a store write must not clobber it.
+    if state.workers.is_open(auth.account.id, &path) {
+        return Err(ApiError::Conflict("room_open"));
+    }
     let max = state.cfg.max_file_bytes;
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -267,6 +271,10 @@ async fn write(
     let root = account_root(&state, &auth);
     let mut tx = state.db.begin().await?;
     let quota = lock_account(&mut tx, account).await?;
+    // (checked again now that the account is locked: a room may have opened while the body came in)
+    if state.workers.is_open(auth.account.id, &path) {
+        return Err(ApiError::Conflict("room_open"));
+    }
     let existing = fetch_file(&mut tx, account, path.as_str()).await?;
     if !pre.holds(existing.as_ref().map(|r| r.2.as_str())) {
         return Err(ApiError::PreconditionFailed);
@@ -320,6 +328,9 @@ async fn remove(
     let root = account_root(&state, &auth);
     let mut tx = state.db.begin().await?;
     lock_account(&mut tx, account).await?;
+    if state.workers.is_open_within(auth.account.id, &path) {
+        return Err(ApiError::Conflict("room_open"));
+    }
     let file = fetch_file(&mut tx, account, path.as_str()).await?;
     let below = fetch_below(&mut tx, account, &path.prefix()).await?;
     let current = match &file {
@@ -370,6 +381,10 @@ async fn rename(
     let root = account_root(&state, &auth);
     let mut tx = state.db.begin().await?;
     lock_account(&mut tx, account).await?;
+    let open = |p: &StorePath| state.workers.is_open_within(auth.account.id, p);
+    if open(&from) || open(&to) {
+        return Err(ApiError::Conflict("room_open"));
+    }
     let src_file = fetch_file(&mut tx, account, from.as_str()).await?;
     let src_below = fetch_below(&mut tx, account, &from.prefix()).await?;
     if src_file.is_none() && src_below.is_empty() {

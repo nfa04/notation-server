@@ -3,6 +3,8 @@
 //! is bound to a network port, so no server is started on the machine.
 #![allow(dead_code)]
 
+pub mod fake_worker;
+
 use std::time::Duration;
 
 use axum::Router;
@@ -156,4 +158,23 @@ pub async fn join_sync(
     send_text(&mut c, &device.answer(&device.room, &nonce)).await;
     assert_eq!(next_text(&mut c).await.as_deref(), Some(r#"{"s":"ready"}"#));
     c
+}
+
+/// The next binary frame; None when the connection ended (or nothing came in time).
+pub async fn next_binary(c: &mut Client) -> Option<Vec<u8>> {
+    timeout(WAIT, async {
+        loop {
+            match c.next().await? {
+                Ok(Message::Binary(b)) => return Some(b.to_vec()),
+                Ok(Message::Ping(_) | Message::Pong(_)) => {}
+                _ => return None,
+            }
+        }
+    })
+    .await
+    .unwrap_or(None)
+}
+
+pub async fn send_binary(c: &mut Client, bytes: &[u8]) {
+    let _ = c.send(Message::Binary(bytes.to_vec().into())).await;
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::ids::hex;
@@ -144,6 +144,77 @@ pub async fn fetch_file(
     .bind(path)
     .fetch_optional(conn)
     .await
+}
+
+/// Why a write done outside the store API could not be recorded.
+#[derive(Debug)]
+pub enum RecordError {
+    QuotaExceeded,
+    NoAccount,
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for RecordError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
+/// Records a file that was written to disk by someone other than the store API (the host worker):
+/// in one transaction that holds the lock on the account row (as the store API's writes do), so the
+/// quota check is exact against parallel writes. Over the quota nothing is recorded.
+pub async fn record_write(
+    pool: &PgPool,
+    account: Uuid,
+    path: &str,
+    size: i64,
+    etag: &str,
+    now: i64,
+) -> Result<(), RecordError> {
+    let mut tx = pool.begin().await?;
+    let quota: Option<(i64,)> =
+        sqlx::query_as("SELECT quota_bytes FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(account)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((quota,)) = quota else {
+        return Err(RecordError::NoAccount);
+    };
+    let existing = fetch_file(&mut tx, account, path).await?;
+    let (used,): (i64,) =
+        sqlx::query_as("SELECT COALESCE(SUM(size), 0)::BIGINT FROM files WHERE account_id = $1")
+            .bind(account)
+            .fetch_one(&mut *tx)
+            .await?;
+    if used - existing.map_or(0, |r| r.1) + size > quota {
+        return Err(RecordError::QuotaExceeded);
+    }
+    sqlx::query(
+        "INSERT INTO files (account_id, path, size, etag, modified_at) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (account_id, path) DO UPDATE \
+         SET size = EXCLUDED.size, etag = EXCLUDED.etag, modified_at = EXCLUDED.modified_at",
+    )
+    .bind(account)
+    .bind(path)
+    .bind(size)
+    .bind(etag)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Whether the account has used up its quota (nothing is left to write a note into).
+pub async fn quota_left(pool: &PgPool, account: Uuid) -> Result<Option<i64>, sqlx::Error> {
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT a.quota_bytes, COALESCE((SELECT SUM(size) FROM files WHERE account_id = a.id), 0)::BIGINT \
+         FROM accounts a WHERE a.id = $1",
+    )
+    .bind(account)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(quota, used)| quota - used))
 }
 
 #[cfg(test)]

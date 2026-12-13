@@ -44,6 +44,16 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The end-to-end tests of the transparent rooms run the real host worker (they skip without HOST_WORKER_BIN).
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - name: Build the host worker for the end-to-end tests
+        working-directory: host_worker
+        run: |
+          dart pub get
+          dart build cli -t bin/host_worker.dart -o build/out
+          ./build/out/bundle/bin/host_worker --version
       - name: cargo fmt --check (on failure, the fix is the `fmt-patch` artifact)
         run: cargo fmt --all --check || { cargo fmt --all; git diff > "$RUNNER_TEMP/fmt.patch"; exit 1; }
       - uses: actions/upload-artifact@v4
@@ -53,7 +63,10 @@ jobs:
           path: ${{ runner.temp }}/fmt.patch
           if-no-files-found: ignore
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - name: cargo test (with the real host worker)
+        env:
+          HOST_WORKER_BIN: ${{ github.workspace }}/host_worker/build/out/bundle/bin/host_worker
+        run: cargo test --workspace --locked
       - run: cargo build --workspace --release --locked
 
   audit:

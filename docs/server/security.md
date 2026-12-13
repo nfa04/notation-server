@@ -72,7 +72,47 @@ either mode (the folder layout is part of the sync design).
 - Bounded everything: 8 devices per room, 16 still proving, 65 536-byte text frames, 60 frames/s,
   64-frame queue per device (a slow one is closed, never waited for), 32 sockets per account.
 
+## Transparent rooms and the host worker
+
+**Transparent means the server can read.** A transparent account's notes are plain files, and a
+live room's session runs on the server: the host worker opens the note, merges the guests' edits
+and writes the file. The server operator (and anyone who gets into the server) can read those
+notes and every live edit. Blind accounts never reach this code: `/api/room/...` answers 409
+`blind_account`.
+
+- **Admission.** Rust admits a peer (valid device token, transparent account, a note in the
+  caller's own store, per-account socket cap, frame size and rate limits) before the worker hears
+  of it. Only frames of admitted peers are passed on, labelled with a random peer id the server
+  made; a client cannot name another peer or room. The room is keyed by the token's account and
+  the `StorePath`-checked path, so another account's note is unreachable (404/400); v1 admits no
+  one but the owner's devices.
+- **What the worker can touch.** It is a child process of the server, the same unprivileged user,
+  started with an empty environment (only `PATH`, `TMPDIR`), `--root DATA_DIR/store` and that as
+  its working directory, killed when the server exits (`kill_on_drop`). It reads and writes only
+  the paths the server names (`<account_id>/<path>`, validated by `StorePath`; the worker also
+  refuses paths that leave its root through a symlink). It can, in principle, read any account's
+  files under the store root, so treat it as part of the trusted server; it has no database
+  access, no tokens and no network role. `server_secret` is outside its root. Its memory and CPU
+  caps are the container's or the service manager's (`MemoryMax=`, `--memory`); the server limits
+  rooms (`HOST_WORKER_MAX_ROOMS`), peers per room (8) and frame sizes. Its stderr goes to the
+  server's stderr: the worker logs no note content (keep it that way when changing it).
+- **Secrets.** `server_secret` (`DATA_DIR/server_secret`, 32 random bytes, mode 0600, created on
+  first start; the server warns when it is readable by others) never leaves the server. A room's
+  session secret is `HMAC-SHA256(server_secret, "<account_id>|<path>")`: it is given to the
+  worker in `open_room` and to the owner's own devices by `GET /api/room-invite` (a valid device
+  token of the account is required). Anyone who holds `server_secret` can join every transparent
+  room; rotating it (delete the file, restart) changes every invite and ends nothing else.
+  Secrets, tokens, frames, note paths and room names are never logged.
+- **Version check.** The worker's `hello` must carry the server's `edit_format_version`; a worker
+  that differs is refused (it is never used again until the server restarts) and the endpoint
+  answers 503 `host_unavailable`. A blind-mode relay fallback comes in phase 3.
+- **Crashes.** A dead worker closes every peer with 1013; it restarts with a growing delay and is
+  benched for 5 minutes after 5 crashes in a row. A room whose write cannot be accounted (over
+  the quota) is ended.
+- **Store consistency.** While a room is open, store writes, deletes and moves of that note (or a
+  directory around it) answer 409 `room_open`, so a store write cannot silently be overwritten by
+  the room's next save.
+
 ## Not in this phase
 
-TLS (run behind a reverse proxy such as Caddy), server-hosted live sessions (the `/live` relay is only a signalling relay), sharing between
-accounts, the admin HTTP API, and the wire-format vectors with the app.
+TLS (run behind a reverse proxy such as Caddy), sharing between accounts (a room admits only its owner's devices), the blind-mode relay fallback, the admin HTTP API, and the wire-format vectors with the app.

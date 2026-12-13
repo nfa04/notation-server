@@ -41,13 +41,20 @@ const READY: &str = r#"{"s":"ready"}"#;
 pub struct FrameGate {
     window_start: Instant,
     count: u32,
+    limit: u32,
 }
 
 impl FrameGate {
     pub fn new(now: Instant) -> Self {
+        Self::with_limit(now, MAX_FRAMES_PER_SECOND)
+    }
+
+    /// A gate that lets `limit` frames through per second.
+    pub fn with_limit(now: Instant, limit: u32) -> Self {
         Self {
             window_start: now,
             count: 0,
+            limit,
         }
     }
 
@@ -58,7 +65,7 @@ impl FrameGate {
             self.count = 0;
         }
         self.count += 1;
-        self.count <= MAX_FRAMES_PER_SECOND
+        self.count <= self.limit
     }
 }
 
@@ -284,7 +291,7 @@ async fn relay_loop(
 }
 
 /// Writes one message; false when the device is gone or too slow to take it.
-async fn send(socket: &mut WebSocket, msg: Message, limits: &Limits) -> bool {
+pub(crate) async fn send(socket: &mut WebSocket, msg: Message, limits: &Limits) -> bool {
     matches!(
         timeout(limits.send_timeout, socket.send(msg)).await,
         Ok(Ok(()))
@@ -292,7 +299,12 @@ async fn send(socket: &mut WebSocket, msg: Message, limits: &Limits) -> bool {
 }
 
 /// Sends a close frame with `code` and waits a moment for the device's answer.
-async fn close(socket: &mut WebSocket, code: u16, reason: &'static str, limits: &Limits) {
+pub(crate) async fn close(
+    socket: &mut WebSocket,
+    code: u16,
+    reason: &'static str,
+    limits: &Limits,
+) {
     let frame = CloseFrame {
         code,
         reason: Utf8Bytes::from_static(reason),

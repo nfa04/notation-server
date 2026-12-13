@@ -36,6 +36,12 @@ pub struct Limits {
     pub ping_every: Duration,
     /// How long one write to a client may take before the client is taken for stuck.
     pub send_timeout: Duration,
+    /// Largest binary frame a device may send into a transparent room.
+    pub room_frame_bytes: usize,
+    /// Frames a device may send into a transparent room in one second.
+    pub room_frames_per_second: u32,
+    /// Frames a device of a transparent room may have waiting.
+    pub room_queue: usize,
 }
 
 impl Default for Limits {
@@ -50,6 +56,9 @@ impl Default for Limits {
             live_idle: Duration::from_secs(90),
             ping_every: Duration::from_secs(25),
             send_timeout: Duration::from_secs(10),
+            room_frame_bytes: 1024 * 1024,
+            room_frames_per_second: 200,
+            room_queue: 256,
         }
     }
 }

@@ -14,6 +14,10 @@ use crate::config::Config;
 use crate::ratelimit::RateLimiter;
 use crate::rooms::{Limits, Rooms};
 use crate::routes;
+use crate::worker::meta::record_saved;
+use crate::worker::{
+    BoxFuture, Launcher, ProcessLauncher, SavedFn, ServerSecret, WorkerConfig, Workers,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -22,6 +26,11 @@ pub struct AppState {
     pub ip_limiter: Arc<RateLimiter>,
     pub account_limiter: Arc<RateLimiter>,
     pub rooms: Arc<Rooms>,
+    /// The host worker and the transparent rooms it hosts.
+    pub workers: Arc<Workers>,
+    /// The secret the live-room secrets are derived from; None until `serve` (or a test) sets it,
+    /// and then transparent rooms answer 503.
+    pub server_secret: Option<Arc<ServerSecret>>,
 }
 
 impl AppState {
@@ -30,13 +39,32 @@ impl AppState {
             max_sockets_per_account: cfg.max_sockets_per_account,
             ..Limits::default()
         };
+        let workers = default_workers(&db, &cfg);
         Self {
             db,
             rooms: Rooms::new(limits),
+            workers,
+            server_secret: None,
             ip_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_ip_per_min)),
             account_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_account_per_min)),
             cfg: Arc::new(cfg),
         }
+    }
+
+    pub fn with_server_secret(mut self, secret: ServerSecret) -> Self {
+        self.server_secret = Some(Arc::new(secret));
+        self
+    }
+
+    /// The same state with another worker supervisor (tests use a fake worker).
+    pub fn with_workers(mut self, workers: Arc<Workers>) -> Self {
+        self.workers = workers;
+        self
+    }
+
+    /// Whether transparent rooms can be offered (`transparent_rooms` in `/api/info`).
+    pub fn transparent_rooms_usable(&self) -> bool {
+        self.server_secret.is_some() && self.workers.usable()
     }
 
     /// The same state with other room limits (tests shorten the times).
@@ -44,6 +72,30 @@ impl AppState {
         self.rooms = Rooms::new(limits);
         self
     }
+}
+
+/// The supervisor of `HOST_WORKER_BIN` (or one that is never usable when it is not set).
+fn default_workers(db: &PgPool, cfg: &Config) -> Arc<Workers> {
+    let launcher = cfg.host_worker_bin.as_ref().and_then(|bin| {
+        if bin.is_file() {
+            let launcher = ProcessLauncher {
+                bin: bin.clone(),
+                root: cfg.store_dir(),
+                max_rooms: cfg.host_worker_max_rooms,
+            };
+            Some(Arc::new(launcher) as Arc<dyn Launcher>)
+        } else {
+            tracing::warn!("HOST_WORKER_BIN is set but is not a file: no transparent rooms");
+            None
+        }
+    });
+    let pool = db.clone();
+    let shared = Arc::new(cfg.clone());
+    let saved: SavedFn = Arc::new(move |ev| -> BoxFuture<'static, _> {
+        let (pool, cfg) = (pool.clone(), Arc::clone(&shared));
+        Box::pin(async move { record_saved(&pool, &cfg, &ev).await })
+    });
+    Workers::new(WorkerConfig::default(), launcher, saved)
 }
 
 /// The address of the client, for rate limiting only (kept in memory, never logged or stored).
