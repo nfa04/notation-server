@@ -79,12 +79,7 @@ async fn guard_and_headers(req: Request, next: Next) -> Response {
     if is_traversal(req.uri().path()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let hashed = req
-        .uri()
-        .path()
-        .rsplit('/')
-        .next()
-        .is_some_and(is_hashed);
+    let hashed = req.uri().path().rsplit('/').next().is_some_and(is_hashed);
     let mut res = next.run(req).await;
     let cache = if hashed && res.status() == StatusCode::OK {
         IMMUTABLE

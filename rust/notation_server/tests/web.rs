@@ -41,7 +41,11 @@ fn site(with_web: bool) -> Site {
     std::fs::write(web.path().join("main.dart.js"), "console.log(1)").expect("js");
     std::fs::write(web.path().join("main-3fa91c2e.js"), "hashed").expect("hashed");
     std::fs::create_dir(web.path().join("canvaskit")).expect("dir");
-    std::fs::write(web.path().join("canvaskit/canvaskit.wasm"), [0, 97, 115, 109]).expect("wasm");
+    std::fs::write(
+        web.path().join("canvaskit/canvaskit.wasm"),
+        [0, 97, 115, 109],
+    )
+    .expect("wasm");
     // A file next to the web folder that must never be served.
     std::fs::write(data.path().join("secret.txt"), "TOP SECRET").expect("secret");
     let cfg = config(data.path(), with_web.then(|| web.path()));
@@ -56,7 +60,10 @@ fn site(with_web: bool) -> Site {
 }
 
 async fn get(app: &Router, uri: &str) -> (Response<Body>, Vec<u8>) {
-    let req = Request::builder().uri(uri).body(Body::empty()).expect("request");
+    let req = Request::builder()
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request");
     let resp = app.clone().oneshot(req).await.expect("response");
     let (parts, body) = resp.into_parts();
     let bytes = axum::body::to_bytes(body, usize::MAX).await.expect("body");

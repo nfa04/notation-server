@@ -32,6 +32,10 @@ RUN touch rust/notation_server/src/main.rs rust/notation_server/src/lib.rs \
 
 # ---- (b) the Dart host worker ------------------------------------------------------------------
 FROM ${DART_IMAGE} AS worker
+# (the sodium build hook compiles libsodium: it needs a C compiler and make)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY host_worker/pubspec.yaml host_worker/pubspec.lock ./
 RUN dart pub get
