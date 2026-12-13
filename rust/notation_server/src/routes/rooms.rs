@@ -178,7 +178,10 @@ async fn room(
             check_shape(&mut conn, account, &path).await?;
         }
     }
-    if quota_left(&state.db, account).await?.is_none_or(|left| left <= 0) {
+    if quota_left(&state.db, account)
+        .await?
+        .is_none_or(|left| left <= 0)
+    {
         return Err(ApiError::QuotaExceeded);
     }
     let secret = secret_of(&state, &who, &path)?;

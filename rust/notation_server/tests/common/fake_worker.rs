@@ -11,9 +11,9 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use notation_server::worker::codec::{Message, Read, read_message, write_message};
@@ -143,9 +143,8 @@ where
         fake.log.lock().unwrap().push(m.clone());
         let room = m.str("room").unwrap_or("").to_owned();
         let peer = m.str("peer").unwrap_or("").to_owned();
-        let reply = |kind: &str, fields: serde_json::Value, body: Vec<u8>| {
-            Message::new(kind, fields, body)
-        };
+        let reply =
+            |kind: &str, fields: serde_json::Value, body: Vec<u8>| Message::new(kind, fields, body);
         let mut out: Vec<Message> = Vec::new();
         match m.kind() {
             "open_room" => {

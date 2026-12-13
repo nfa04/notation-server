@@ -85,7 +85,11 @@ async fn route(
     let Ok(permit) = host.rooms.sockets.acquire(acct) else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let session = match host.workers.join(request(acct, &path, host.max_peers)).await {
+    let session = match host
+        .workers
+        .join(request(acct, &path, host.max_peers))
+        .await
+    {
         Ok(s) => s,
         Err(JoinError::Unavailable(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(JoinError::RoomFull | JoinError::Busy) => {
@@ -105,12 +109,7 @@ struct Setup {
     saved: Saved,
 }
 
-fn setup_with(
-    cfg: WorkerConfig,
-    limits: Limits,
-    outcome: SavedOutcome,
-    max_peers: usize,
-) -> Setup {
+fn setup_with(cfg: WorkerConfig, limits: Limits, outcome: SavedOutcome, max_peers: usize) -> Setup {
     let fake = Fake::new();
     let (saved_fn, saved) = recording(outcome);
     let workers = Workers::new(cfg, Some(fake.launcher()), saved_fn);
@@ -173,7 +172,10 @@ async fn a_peer_opens_the_room_and_frames_go_both_ways() {
     assert_eq!(h["secret"].as_str().unwrap().len(), 43);
     assert!(h["room"].as_str().unwrap().starts_with(&acct));
     assert_eq!(s.fake.count("peer_joined"), 1);
-    assert!(s.workers.is_open(account(1), &StorePath::parse("notes/a.uninote").unwrap()));
+    assert!(
+        s.workers
+            .is_open(account(1), &StorePath::parse("notes/a.uninote").unwrap())
+    );
 }
 
 #[tokio::test]
@@ -231,10 +233,16 @@ async fn rooms_of_two_accounts_are_separate_even_for_the_same_path() {
     let _b = join(&s, "n.uninote", 2).await;
     let opens = s.fake.messages("open_room");
     assert_eq!(opens.len(), 2);
-    let paths: Vec<_> = opens.iter().map(|m| m.str("path").unwrap().to_owned()).collect();
+    let paths: Vec<_> = opens
+        .iter()
+        .map(|m| m.str("path").unwrap().to_owned())
+        .collect();
     assert_ne!(paths[0], paths[1]);
     assert!(paths[0].ends_with("/n.uninote") && paths[1].ends_with("/n.uninote"));
-    let rooms: Vec<_> = opens.iter().map(|m| m.str("room").unwrap().to_owned()).collect();
+    let rooms: Vec<_> = opens
+        .iter()
+        .map(|m| m.str("room").unwrap().to_owned())
+        .collect();
     assert_ne!(rooms[0], rooms[1]);
 }
 
@@ -304,7 +312,11 @@ async fn a_room_has_a_peer_limit() {
     let headers = [("x-account", acct)];
     let third = open(&s.router, "/room/n.uninote", &headers, &[]).await;
     assert_eq!(third.err(), Some(429));
-    assert_eq!(s.workers.peer_count(account(1), &StorePath::parse("n.uninote").unwrap()), 2);
+    assert_eq!(
+        s.workers
+            .peer_count(account(1), &StorePath::parse("n.uninote").unwrap()),
+        2
+    );
 }
 
 #[tokio::test]
@@ -328,7 +340,11 @@ async fn a_worker_with_another_edit_format_is_refused() {
     }
     assert!(!s.workers.usable());
     assert_eq!(s.workers.availability(), Err(Unavailable::VersionMismatch));
-    assert_eq!(s.fake.launched(), 1, "a refused worker is not started again");
+    assert_eq!(
+        s.fake.launched(),
+        1,
+        "a refused worker is not started again"
+    );
     assert_eq!(s.fake.count("open_room"), 0);
 }
 

@@ -684,9 +684,10 @@ impl Workers {
             for slot in r.peers.values() {
                 tell_close(slot, 1013, "host restarting");
             }
-            r.state.send_replace(RoomState::Failed(JoinError::Unavailable(
-                Unavailable::Restarting,
-            )));
+            r.state
+                .send_replace(RoomState::Failed(JoinError::Unavailable(
+                    Unavailable::Restarting,
+                )));
         }
     }
 
@@ -976,7 +977,6 @@ impl PeerSession {
 
 impl Drop for PeerSession {
     fn drop(&mut self) {
-        self.host
-            .peer_gone(self.generation, &self.room, &self.peer);
+        self.host.peer_gone(self.generation, &self.room, &self.peer);
     }
 }

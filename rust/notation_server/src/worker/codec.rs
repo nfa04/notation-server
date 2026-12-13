@@ -225,14 +225,14 @@ mod tests {
     #[tokio::test]
     async fn a_payload_that_is_not_a_message_is_dropped() {
         let cases: Vec<Vec<u8>> = vec![
-            raw(&[0, 0]),                                  // shorter than the header length
-            raw(&[0, 0, 0, 99, 1]),                        // header longer than the payload
-            with_header(b"not json"),                      // header not JSON
-            with_header(b"[1,2]"),                         // not an object
-            with_header(br#"{"v":1}"#),                    // no t
-            with_header(br#"{"t":"x"}"#),                  // no v
-            with_header(br#"{"v":2,"t":"x"}"#),            // wrong v
-            with_header(br#"{"v":1,"t":5}"#),              // t not a string
+            raw(&[0, 0]),                       // shorter than the header length
+            raw(&[0, 0, 0, 99, 1]),             // header longer than the payload
+            with_header(b"not json"),           // header not JSON
+            with_header(b"[1,2]"),              // not an object
+            with_header(br#"{"v":1}"#),         // no t
+            with_header(br#"{"t":"x"}"#),       // no v
+            with_header(br#"{"v":2,"t":"x"}"#), // wrong v
+            with_header(br#"{"v":1,"t":5}"#),   // t not a string
         ];
         for wire in cases {
             let got = read_message(&mut wire.as_slice(), 1024).await.unwrap();

@@ -64,11 +64,7 @@ impl ServerSecret {
     }
 
     /// `HMAC-SHA256(server_secret, "<account_id>|<path>")`: the secret of that note's live room.
-    pub fn room_secret(
-        &self,
-        account: AccountId,
-        path: &StorePath,
-    ) -> Result<[u8; 32], ApiError> {
+    pub fn room_secret(&self, account: AccountId, path: &StorePath) -> Result<[u8; 32], ApiError> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).map_err(|_| ApiError::Internal)?;
         mac.update(format!("{account}|{path}").as_bytes());
         Ok(mac.finalize().into_bytes().into())
@@ -115,11 +111,7 @@ pub async fn record_saved(pool: &PgPool, cfg: &Config, ev: &SavedEvent) -> Saved
 }
 
 /// The size and SHA-256 of the file; None when it is over `max` bytes.
-async fn hash_file(
-    root: &Path,
-    path: &StorePath,
-    max: u64,
-) -> io::Result<Option<(u64, [u8; 32])>> {
+async fn hash_file(root: &Path, path: &StorePath, max: u64) -> io::Result<Option<(u64, [u8; 32])>> {
     let Some(disk) = existing_path(root, path).await? else {
         return Err(io::Error::from(io::ErrorKind::NotFound));
     };
@@ -156,7 +148,12 @@ mod tests {
         assert_eq!(base, s.room_secret(a, &p).unwrap());
         assert_ne!(base, s.room_secret(b, &p).unwrap());
         assert_ne!(base, s.room_secret(a, &q).unwrap());
-        assert_ne!(base, ServerSecret::from_bytes([8; 32]).room_secret(a, &p).unwrap());
+        assert_ne!(
+            base,
+            ServerSecret::from_bytes([8; 32])
+                .room_secret(a, &p)
+                .unwrap()
+        );
     }
 
     #[tokio::test]

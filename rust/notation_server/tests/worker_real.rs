@@ -82,7 +82,10 @@ async fn the_real_worker_hosts_a_room_writes_the_note_and_survives_garbage() {
     };
     let workers = Workers::new(cfg, Some(Arc::new(launcher)), saved);
     let account = AccountId::new();
-    let disk = root.path().join(account.to_string()).join("notes/n.uninote");
+    let disk = root
+        .path()
+        .join(account.to_string())
+        .join("notes/n.uninote");
 
     // open (create); a second peer sends garbage: the worker may end that peer's link, but the
     // room and the other peer carry on
@@ -92,7 +95,9 @@ async fn the_real_worker_hosts_a_room_writes_the_note_and_survives_garbage() {
     let rude = workers.join(request(account, true)).await.expect("join");
     rude.send(vec![0xff; 200]).await.expect("send");
     rude.send(Vec::new()).await.expect("send");
-    rude.send(b"{\"not\":\"a sealed message\"}".to_vec()).await.expect("send");
+    rude.send(b"{\"not\":\"a sealed message\"}".to_vec())
+        .await
+        .expect("send");
     let closed = timeout(Duration::from_millis(1500), async {
         loop {
             match steady.recv().await {
@@ -103,7 +108,10 @@ async fn the_real_worker_hosts_a_room_writes_the_note_and_survives_garbage() {
         }
     })
     .await;
-    assert!(closed.is_err(), "garbage from another peer must not end the room: {closed:?}");
+    assert!(
+        closed.is_err(),
+        "garbage from another peer must not end the room: {closed:?}"
+    );
     assert_eq!(workers.room_count(), 1);
     drop(rude);
     assert_eq!(workers.room_count(), 1, "one peer is still in");
@@ -111,7 +119,10 @@ async fn the_real_worker_hosts_a_room_writes_the_note_and_survives_garbage() {
 
     // the last peer leaves: the worker writes the note and the server hears about it
     drop(session);
-    assert!(eventually(|| !seen.lock().unwrap().is_empty()).await, "saved arrives");
+    assert!(
+        eventually(|| !seen.lock().unwrap().is_empty()).await,
+        "saved arrives"
+    );
     assert!(eventually(|| workers.room_count() == 0).await);
     let first = seen.lock().unwrap()[0].clone();
     assert_eq!(first.account, account);
@@ -124,7 +135,11 @@ async fn the_real_worker_hosts_a_room_writes_the_note_and_survives_garbage() {
     let second = workers.join(request(account, false)).await.expect("rejoin");
     drop(second);
     assert!(eventually(|| workers.room_count() == 0).await);
-    assert_eq!(std::fs::read(&disk).unwrap(), bytes, "an unchanged note is not rewritten");
+    assert_eq!(
+        std::fs::read(&disk).unwrap(),
+        bytes,
+        "an unchanged note is not rewritten"
+    );
 
     workers.shutdown().await;
 }
@@ -207,7 +222,10 @@ async fn the_real_worker_behind_the_real_router_opens_saves_and_closes_a_note() 
     send_binary(&mut rude, &[0xff; 64]).await;
     send_binary(&mut rude, b"").await;
     let closed = timeout(Duration::from_millis(1500), close_code(&mut steady)).await;
-    assert!(closed.is_err(), "the other peer must stay connected: {closed:?}");
+    assert!(
+        closed.is_err(),
+        "the other peer must stay connected: {closed:?}"
+    );
     drop(rude);
     drop(steady);
 
@@ -225,7 +243,9 @@ async fn the_real_worker_behind_the_real_router_opens_saves_and_closes_a_note() 
             )
             .await
             .expect("response");
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
         let j: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         if let Some(e) = j["entries"].as_array().and_then(|e| e.first()) {
             entry = Some(e.clone());

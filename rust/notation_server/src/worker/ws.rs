@@ -13,9 +13,7 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 use super::host::{PeerOut, PeerSession};
 use crate::rooms::Limits;
 use crate::rooms::hub::SocketPermit;
-use crate::rooms::ws::{
-    CLOSE_GOING_AWAY, CLOSE_POLICY, CLOSE_TRY_AGAIN, FrameGate, close, send,
-};
+use crate::rooms::ws::{CLOSE_GOING_AWAY, CLOSE_POLICY, CLOSE_TRY_AGAIN, FrameGate, close, send};
 
 pub async fn run_peer(
     mut socket: WebSocket,

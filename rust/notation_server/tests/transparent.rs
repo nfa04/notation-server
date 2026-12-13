@@ -126,7 +126,9 @@ async fn account(app: &App, name: &str, mode: Mode) -> (AccountId, String) {
 
 async fn another_device(app: &App, id: AccountId) -> String {
     let mut conn = app.pool.acquire().await.expect("conn");
-    let (_, token) = insert_device(&mut conn, id, "second").await.expect("device");
+    let (_, token) = insert_device(&mut conn, id, "second")
+        .await
+        .expect("device");
     token.expose().to_owned()
 }
 
@@ -214,11 +216,20 @@ fn lazy_router() -> Router {
 #[tokio::test]
 async fn the_room_endpoints_refuse_a_missing_or_bad_token_before_anything_else() {
     let r = lazy_router();
-    assert_eq!(open(&r, "/api/room/a.uninote", &[], &[]).await.err(), Some(401));
+    assert_eq!(
+        open(&r, "/api/room/a.uninote", &[], &[]).await.err(),
+        Some(401)
+    );
     let bad = [("authorization", "Bearer nope")];
-    assert_eq!(open(&r, "/api/room/a.uninote", &bad, &[]).await.err(), Some(401));
+    assert_eq!(
+        open(&r, "/api/room/a.uninote", &bad, &[]).await.err(),
+        Some(401)
+    );
     let proto = ["notation-token.nope"];
-    assert_eq!(open(&r, "/api/room/a.uninote", &[], &proto).await.err(), Some(401));
+    assert_eq!(
+        open(&r, "/api/room/a.uninote", &[], &proto).await.err(),
+        Some(401)
+    );
     let resp = r
         .clone()
         .oneshot(
@@ -235,10 +246,17 @@ async fn the_room_endpoints_refuse_a_missing_or_bad_token_before_anything_else()
 #[tokio::test]
 async fn info_does_not_offer_transparent_rooms_without_a_worker() {
     let resp = lazy_router()
-        .oneshot(Request::builder().uri("/api/info").body(Body::empty()).expect("request"))
+        .oneshot(
+            Request::builder()
+                .uri("/api/info")
+                .body(Body::empty())
+                .expect("request"),
+        )
         .await
         .expect("response");
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
     let j: Value = serde_json::from_slice(&body).expect("json");
     let features = j["features"].as_array().expect("features");
     assert!(!features.iter().any(|f| f == "transparent_rooms"));
@@ -251,8 +269,18 @@ async fn a_blind_account_is_refused_with_409() {
     let Some(app) = setup(true).await else { return };
     let (_, token) = account(&app, "blindy", Mode::Blind).await;
     put_note(&app, &token, "a.uninote", b"abc").await;
-    assert_eq!(ws(&app, "/api/room/a.uninote", &token).await.err(), Some(409));
-    let r = http(&app, "GET", "/api/room-invite?path=a.uninote", Some(&token), b"").await;
+    assert_eq!(
+        ws(&app, "/api/room/a.uninote", &token).await.err(),
+        Some(409)
+    );
+    let r = http(
+        &app,
+        "GET",
+        "/api/room-invite?path=a.uninote",
+        Some(&token),
+        b"",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert_eq!(r.json()["error"], "blind_account");
     assert_eq!(app.fake.launched(), 0, "the worker was never needed");
@@ -260,33 +288,68 @@ async fn a_blind_account_is_refused_with_409() {
 
 #[tokio::test]
 async fn without_a_usable_worker_the_room_answers_503_and_info_hides_the_feature() {
-    let Some(app) = setup(false).await else { return };
+    let Some(app) = setup(false).await else {
+        return;
+    };
     let (_, token) = account(&app, "alice", Mode::Transparent).await;
     put_note(&app, &token, "a.uninote", b"abc").await;
-    assert_eq!(ws(&app, "/api/room/a.uninote", &token).await.err(), Some(503));
-    let r = http(&app, "GET", "/api/room-invite?path=a.uninote", Some(&token), b"").await;
+    assert_eq!(
+        ws(&app, "/api/room/a.uninote", &token).await.err(),
+        Some(503)
+    );
+    let r = http(
+        &app,
+        "GET",
+        "/api/room-invite?path=a.uninote",
+        Some(&token),
+        b"",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(r.json()["error"], "host_unavailable");
     let info = http(&app, "GET", "/api/info", None, b"").await.json();
-    assert!(!info["features"].as_array().unwrap().iter().any(|f| f == "transparent_rooms"));
+    assert!(
+        !info["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "transparent_rooms")
+    );
 }
 
 #[tokio::test]
 async fn a_version_mismatch_answers_503_and_info_hides_the_feature() {
     let Some(app) = setup(true).await else { return };
-    app.fake.version.store(7, std::sync::atomic::Ordering::SeqCst);
+    app.fake
+        .version
+        .store(7, std::sync::atomic::Ordering::SeqCst);
     let (_, token) = account(&app, "alice", Mode::Transparent).await;
     put_note(&app, &token, "a.uninote", b"abc").await;
-    assert_eq!(ws(&app, "/api/room/a.uninote", &token).await.err(), Some(503));
+    assert_eq!(
+        ws(&app, "/api/room/a.uninote", &token).await.err(),
+        Some(503)
+    );
     let info = http(&app, "GET", "/api/info", None, b"").await.json();
-    assert!(!info["features"].as_array().unwrap().iter().any(|f| f == "transparent_rooms"));
+    assert!(
+        !info["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "transparent_rooms")
+    );
 }
 
 #[tokio::test]
 async fn info_offers_the_feature_when_a_worker_is_usable() {
     let Some(app) = setup(true).await else { return };
     let info = http(&app, "GET", "/api/info", None, b"").await.json();
-    assert!(info["features"].as_array().unwrap().iter().any(|f| f == "transparent_rooms"));
+    assert!(
+        info["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "transparent_rooms")
+    );
 }
 
 #[tokio::test]
@@ -296,7 +359,9 @@ async fn frames_reach_the_worker_and_replies_reach_the_peer() {
     put_note(&app, &token, "notes/a b.uninote", b"abc").await;
     // two devices of the same account; one uses the browser subprotocol
     let second = another_device(&app, id).await;
-    let mut a = ws(&app, "/api/room/notes/a%20b.uninote", &token).await.expect("upgrade");
+    let mut a = ws(&app, "/api/room/notes/a%20b.uninote", &token)
+        .await
+        .expect("upgrade");
     let protocols = [format!("notation-token.{second}")];
     let p: Vec<&str> = protocols.iter().map(String::as_str).collect();
     let (mut b, chosen) = open(&app.router, "/api/room/notes/a%20b.uninote", &[], &p)
@@ -312,7 +377,10 @@ async fn frames_reach_the_worker_and_replies_reach_the_peer() {
 
     let opens = app.fake.messages("open_room");
     assert_eq!(opens.len(), 1);
-    assert_eq!(opens[0].str("path").unwrap(), format!("{id}/notes/a b.uninote"));
+    assert_eq!(
+        opens[0].str("path").unwrap(),
+        format!("{id}/notes/a b.uninote")
+    );
     assert_eq!(opens[0].header["create"], false);
     assert_eq!(opens[0].str("host_name"), Some("alice"));
 }
@@ -341,15 +409,32 @@ async fn the_invite_secret_is_the_one_the_worker_gets() {
     let secret = j["secret"].as_str().unwrap().to_owned();
     assert_eq!(secret.len(), 43);
     // stable, and different for another note and for another account's note of the same path
-    assert_eq!(get(&token, "a.uninote").await.json()["secret"], secret.as_str());
-    assert_ne!(get(&token, "d/b.uninote").await.json()["secret"], secret.as_str());
-    assert_ne!(get(&other, "a.uninote").await.json()["secret"], secret.as_str());
-    assert_eq!(get(&token, "d/b.uninote").await.json()["room_path"], "/api/room/d/b.uninote");
+    assert_eq!(
+        get(&token, "a.uninote").await.json()["secret"],
+        secret.as_str()
+    );
+    assert_ne!(
+        get(&token, "d/b.uninote").await.json()["secret"],
+        secret.as_str()
+    );
+    assert_ne!(
+        get(&other, "a.uninote").await.json()["secret"],
+        secret.as_str()
+    );
+    assert_eq!(
+        get(&token, "d/b.uninote").await.json()["room_path"],
+        "/api/room/d/b.uninote"
+    );
     // a missing note and a bad path
-    assert_eq!(get(&token, "missing.uninote").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&token, "missing.uninote").await.status,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(get(&token, "..%2Fx").await.status, StatusCode::BAD_REQUEST);
 
-    let _c = ws(&app, "/api/room/a.uninote", &token).await.expect("upgrade");
+    let _c = ws(&app, "/api/room/a.uninote", &token)
+        .await
+        .expect("upgrade");
     let opens = app.fake.messages("open_room");
     assert_eq!(opens[0].str("secret"), Some(secret.as_str()));
 }
@@ -358,22 +443,41 @@ async fn the_invite_secret_is_the_one_the_worker_gets() {
 async fn a_missing_note_is_404_unless_it_is_made_and_a_bad_path_is_400() {
     let Some(app) = setup(true).await else { return };
     let (id, token) = account(&app, "alice", Mode::Transparent).await;
-    assert_eq!(ws(&app, "/api/room/new.uninote", &token).await.err(), Some(404));
-    assert_eq!(ws(&app, "/api/room/a/../b.uninote", &token).await.err(), Some(400));
-    assert_eq!(ws(&app, "/api/room/new.uninote?note_id=bad%20id", &token).await.err(), Some(400));
+    assert_eq!(
+        ws(&app, "/api/room/new.uninote", &token).await.err(),
+        Some(404)
+    );
+    assert_eq!(
+        ws(&app, "/api/room/a/../b.uninote", &token).await.err(),
+        Some(400)
+    );
+    assert_eq!(
+        ws(&app, "/api/room/new.uninote?note_id=bad%20id", &token)
+            .await
+            .err(),
+        Some(400)
+    );
     assert_eq!(app.fake.count("open_room"), 0);
 
-    let c = ws(&app, "/api/room/new.uninote?create=1&note_id=n-1", &token).await.expect("upgrade");
+    let c = ws(&app, "/api/room/new.uninote?create=1&note_id=n-1", &token)
+        .await
+        .expect("upgrade");
     let opens = app.fake.messages("open_room");
     assert_eq!(opens[0].header["create"], true);
     assert_eq!(opens[0].str("note_id"), Some("n-1"));
-    assert_eq!(opens[0].str("path"), Some(format!("{id}/new.uninote").as_str()));
+    assert_eq!(
+        opens[0].str("path"),
+        Some(format!("{id}/new.uninote").as_str())
+    );
     // the last peer leaves: the note the worker made appears in the store API
     drop(c);
     let listed = async {
         for _ in 0..200 {
             let r = http(&app, "GET", "/api/store/list", Some(&token), b"").await;
-            if r.json()["entries"].as_array().is_some_and(|e| !e.is_empty()) {
+            if r.json()["entries"]
+                .as_array()
+                .is_some_and(|e| !e.is_empty())
+            {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -390,19 +494,38 @@ async fn another_accounts_note_is_unreachable() {
     let (bob_id, bob) = account(&app, "bobby", Mode::Transparent).await;
     put_note(&app, &alice, "secret.uninote", b"alice's").await;
     // bob names the same path: it is looked up in bob's own store, where there is none
-    assert_eq!(ws(&app, "/api/room/secret.uninote", &bob).await.err(), Some(404));
-    let r = http(&app, "GET", "/api/room-invite?path=secret.uninote", Some(&bob), b"").await;
+    assert_eq!(
+        ws(&app, "/api/room/secret.uninote", &bob).await.err(),
+        Some(404)
+    );
+    let r = http(
+        &app,
+        "GET",
+        "/api/room-invite?path=secret.uninote",
+        Some(&bob),
+        b"",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     // traversal into the other account's directory
     for p in ["../x/secret.uninote", "%2E%2E/x/secret.uninote"] {
-        assert_eq!(ws(&app, &format!("/api/room/{p}"), &bob).await.err(), Some(400), "{p}");
+        assert_eq!(
+            ws(&app, &format!("/api/room/{p}"), &bob).await.err(),
+            Some(400),
+            "{p}"
+        );
     }
     // whatever bob opens lives under his own account id
     put_note(&app, &bob, "secret.uninote", b"bob's").await;
-    let _c = ws(&app, "/api/room/secret.uninote", &bob).await.expect("upgrade");
+    let _c = ws(&app, "/api/room/secret.uninote", &bob)
+        .await
+        .expect("upgrade");
     let opens = app.fake.messages("open_room");
     assert_eq!(opens.len(), 1);
-    assert_eq!(opens[0].str("path"), Some(format!("{bob_id}/secret.uninote").as_str()));
+    assert_eq!(
+        opens[0].str("path"),
+        Some(format!("{bob_id}/secret.uninote").as_str())
+    );
 }
 
 #[tokio::test]
@@ -410,8 +533,12 @@ async fn the_last_peer_leaving_closes_the_room_and_the_store_sees_the_new_file()
     let Some(app) = setup(true).await else { return };
     let (_, token) = account(&app, "alice", Mode::Transparent).await;
     put_note(&app, &token, "a.uninote", b"old").await;
-    app.fake.write_bytes.store(7, std::sync::atomic::Ordering::SeqCst);
-    let c = ws(&app, "/api/room/a.uninote", &token).await.expect("upgrade");
+    app.fake
+        .write_bytes
+        .store(7, std::sync::atomic::Ordering::SeqCst);
+    let c = ws(&app, "/api/room/a.uninote", &token)
+        .await
+        .expect("upgrade");
     drop(c);
     assert!(eventually(|| app.fake.count("close_room") == 1).await);
     let expected = sha_hex(&[b'n'; 7]);
@@ -442,8 +569,12 @@ async fn a_write_over_the_quota_is_refused_and_ends_the_room() {
         .execute(&app.pool)
         .await
         .expect("quota");
-    app.fake.write_bytes.store(500, std::sync::atomic::Ordering::SeqCst);
-    let mut c = ws(&app, "/api/room/a.uninote", &token).await.expect("upgrade");
+    app.fake
+        .write_bytes
+        .store(500, std::sync::atomic::Ordering::SeqCst);
+    let mut c = ws(&app, "/api/room/a.uninote", &token)
+        .await
+        .expect("upgrade");
     let _ = next_binary(&mut c).await;
     send_binary(&mut c, b"save").await;
     assert_eq!(close_code(&mut c).await, 1008);
@@ -456,7 +587,10 @@ async fn a_write_over_the_quota_is_refused_and_ends_the_room() {
         .execute(&app.pool)
         .await
         .expect("quota");
-    assert_eq!(ws(&app, "/api/room/a.uninote", &token).await.err(), Some(507));
+    assert_eq!(
+        ws(&app, "/api/room/a.uninote", &token).await.err(),
+        Some(507)
+    );
 }
 
 #[tokio::test]
@@ -465,25 +599,58 @@ async fn a_store_write_to_a_note_with_an_open_room_is_a_409_until_the_room_close
     let (_, token) = account(&app, "alice", Mode::Transparent).await;
     put_note(&app, &token, "d/a.uninote", b"abc").await;
     put_note(&app, &token, "other.txt", b"x").await;
-    let c = ws(&app, "/api/room/d/a.uninote", &token).await.expect("upgrade");
-    let r = http(&app, "PUT", "/api/store/file/d/a.uninote", Some(&token), b"new").await;
+    let c = ws(&app, "/api/room/d/a.uninote", &token)
+        .await
+        .expect("upgrade");
+    let r = http(
+        &app,
+        "PUT",
+        "/api/store/file/d/a.uninote",
+        Some(&token),
+        b"new",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     assert_eq!(r.json()["error"], "room_open");
     // removing or moving the note, or the directory around it, is refused as well
-    let r = http(&app, "DELETE", "/api/store/file/d/a.uninote", Some(&token), b"").await;
+    let r = http(
+        &app,
+        "DELETE",
+        "/api/store/file/d/a.uninote",
+        Some(&token),
+        b"",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     let r = http(&app, "DELETE", "/api/store/file/d", Some(&token), b"").await;
     assert_eq!(r.status, StatusCode::CONFLICT);
     let mv = br#"{"from":"d/a.uninote","to":"e.uninote"}"#;
-    assert_eq!(http(&app, "POST", "/api/store/move", Some(&token), mv).await.status, StatusCode::CONFLICT);
+    assert_eq!(
+        http(&app, "POST", "/api/store/move", Some(&token), mv)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
     let mv = br#"{"from":"other.txt","to":"d/a.uninote"}"#;
-    assert_eq!(http(&app, "POST", "/api/store/move", Some(&token), mv).await.status, StatusCode::CONFLICT);
+    assert_eq!(
+        http(&app, "POST", "/api/store/move", Some(&token), mv)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
     // other files are not affected
     let r = http(&app, "PUT", "/api/store/file/other.txt", Some(&token), b"y").await;
     assert_eq!(r.status, StatusCode::OK);
     drop(c);
     assert!(eventually(|| app.workers.room_count() == 0).await);
-    let r = http(&app, "PUT", "/api/store/file/d/a.uninote", Some(&token), b"new").await;
+    let r = http(
+        &app,
+        "PUT",
+        "/api/store/file/d/a.uninote",
+        Some(&token),
+        b"new",
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK);
 }
 
@@ -492,12 +659,16 @@ async fn a_crash_closes_the_peers_and_the_room_opens_again_on_the_restarted_work
     let Some(app) = setup(true).await else { return };
     let (_, token) = account(&app, "alice", Mode::Transparent).await;
     put_note(&app, &token, "a.uninote", b"abc").await;
-    let mut c = ws(&app, "/api/room/a.uninote", &token).await.expect("upgrade");
+    let mut c = ws(&app, "/api/room/a.uninote", &token)
+        .await
+        .expect("upgrade");
     let _ = next_binary(&mut c).await;
     app.fake.crash();
     assert_eq!(close_code(&mut c).await, 1013);
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let mut again = ws(&app, "/api/room/a.uninote", &token).await.expect("upgrade");
+    let mut again = ws(&app, "/api/room/a.uninote", &token)
+        .await
+        .expect("upgrade");
     assert_eq!(next_binary(&mut again).await.unwrap(), b"welcome");
     assert_eq!(app.fake.launched(), 2);
 }
@@ -511,6 +682,9 @@ async fn a_revoked_device_cannot_join() {
         .execute(&app.pool)
         .await
         .expect("revoke");
-    assert_eq!(ws(&app, "/api/room/a.uninote", &token).await.err(), Some(401));
+    assert_eq!(
+        ws(&app, "/api/room/a.uninote", &token).await.err(),
+        Some(401)
+    );
     assert_eq!(app.fake.launched(), 0);
 }
