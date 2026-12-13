@@ -1,0 +1,19 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+//! Notation Server: accounts, sync storage and live sessions for the Notation app. See docs/PLAN.md.
+
+pub mod admin;
+pub mod app;
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod fsstore;
+pub mod ids;
+pub mod ratelimit;
+pub mod routes;
+pub mod storemeta;
+
+/// The edit-format version this server speaks (constant until the host worker exists).
+pub const EDIT_FORMAT_VERSION: u32 = 1;

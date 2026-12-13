@@ -1,0 +1,59 @@
+//! Configuration from the environment.
+
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub database_url: String,
+    pub data_dir: PathBuf,
+    pub bind: String,
+    pub max_file_bytes: u64,
+    pub default_quota_bytes: u64,
+    /// Read the client address from `X-Forwarded-For` (only behind a reverse proxy you control).
+    pub trust_proxy: bool,
+    /// Attempts per minute on the auth endpoints, per client address and per username.
+    pub rate_ip_per_min: u32,
+    pub rate_account_per_min: u32,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{0} is not set")]
+    Missing(&'static str),
+    #[error("{0} is not a valid number")]
+    BadNumber(&'static str),
+}
+
+fn number(name: &'static str, default: u64) -> Result<u64, ConfigError> {
+    match std::env::var(name) {
+        Ok(v) => v.trim().parse().map_err(|_| ConfigError::BadNumber(name)),
+        Err(_) => Ok(default),
+    }
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let database_url =
+            std::env::var("DATABASE_URL").map_err(|_| ConfigError::Missing("DATABASE_URL"))?;
+        Ok(Self {
+            database_url,
+            data_dir: PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "data".into())),
+            bind: std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".into()),
+            max_file_bytes: number("MAX_FILE_BYTES", 64 * 1024 * 1024)?,
+            default_quota_bytes: number("DEFAULT_QUOTA_BYTES", 5 * 1024 * 1024 * 1024)?,
+            trust_proxy: number("TRUST_PROXY", 0)? != 0,
+            rate_ip_per_min: u32::try_from(number("RATE_IP_PER_MIN", 30)?)
+                .map_err(|_| ConfigError::BadNumber("RATE_IP_PER_MIN"))?,
+            rate_account_per_min: u32::try_from(number("RATE_ACCOUNT_PER_MIN", 10)?)
+                .map_err(|_| ConfigError::BadNumber("RATE_ACCOUNT_PER_MIN"))?,
+        })
+    }
+
+    pub fn store_dir(&self) -> PathBuf {
+        self.data_dir.join("store")
+    }
+
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.data_dir.join("tmp")
+    }
+}

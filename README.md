@@ -3,9 +3,26 @@
 A self-hostable, multi-account server for [Notation](https://github.com/nfa04/notation): sync storage (blind or transparent per
 account), live editing with the server as the session host, sharing between accounts, and the web app.
 
-Status: planning. See [docs/PLAN.md](docs/PLAN.md).
+Status: phase 1a (server base) is built: accounts with invite-only registration, per-device
+tokens, keybag storage, the file store API (the app's `CloudFolder` contract), quotas, rate limits
+and an admin CLI. Live sessions, sharing and the web app come in later phases. See
+[docs/PLAN.md](docs/PLAN.md), [docs/server/api.md](docs/server/api.md) and
+[docs/server/security.md](docs/server/security.md).
 
 - `rust/notation_server/`: the network server (Rust; PostgreSQL for metadata).
 - `host_worker/`: the Dart worker that hosts sessions for transparent accounts with the app's own code.
 
 Licence: GNU AGPL v3 or later, the same as the app.
+
+## Running (development)
+
+```
+export DATABASE_URL=postgres://user:password@localhost/notation
+export DATA_DIR=./data
+cargo run -- admin create alice      # prints a one-time admin invite
+cargo run -- serve
+```
+
+Tests that need PostgreSQL run when `DATABASE_URL` points at a throwaway database (each test
+makes a schema of its own) and are skipped otherwise: `cargo test --workspace --locked`.
+Before pushing: `cargo fmt --all`, `cargo clippy --workspace --all-targets --locked -- -D warnings`.
