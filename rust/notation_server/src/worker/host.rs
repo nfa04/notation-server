@@ -194,6 +194,23 @@ struct State {
     ready_since: Option<Instant>,
     stopping: bool,
     rooms: HashMap<String, Room>,
+    /// What the worker said in its last `hello`.
+    worker_version: Option<String>,
+    worker_edit_format: Option<u64>,
+}
+
+/// What the admin API shows of the worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerStatus {
+    /// `not_configured`, `idle`, `ready`, `down` or `refused`.
+    pub state: &'static str,
+    pub usable: bool,
+    /// Crashed too often and waiting before the next try.
+    pub benched: bool,
+    pub worker_version: Option<String>,
+    pub edit_format_version: Option<u64>,
+    /// Why no room can be offered, when none can.
+    pub reason: Option<&'static str>,
 }
 
 pub struct Workers {
@@ -278,6 +295,8 @@ impl Workers {
                 ready_since: None,
                 stopping: false,
                 rooms: HashMap::new(),
+                worker_version: None,
+                worker_edit_format: None,
             }),
             start_lock: tokio::sync::Mutex::new(()),
         })
@@ -308,6 +327,27 @@ impl Workers {
 
     pub fn usable(&self) -> bool {
         self.availability().is_ok()
+    }
+
+    /// A snapshot for the admin API.
+    pub fn status(&self) -> WorkerStatus {
+        let availability = self.availability();
+        let s = lock_state(&self.state);
+        let state = match s.phase {
+            Phase::Off => "not_configured",
+            Phase::Idle => "idle",
+            Phase::Ready => "ready",
+            Phase::Down => "down",
+            Phase::Refused => "refused",
+        };
+        WorkerStatus {
+            state,
+            usable: availability.is_ok(),
+            benched: availability == Err(Unavailable::CrashedTooOften),
+            worker_version: s.worker_version.clone(),
+            edit_format_version: s.worker_edit_format,
+            reason: availability.err().map(Unavailable::message),
+        }
     }
 
     /// Starts the worker now (so its version is known before the first room), if one is configured.
@@ -437,6 +477,11 @@ impl Workers {
             return Err(failed(self.as_ref()));
         };
         let theirs = hello.number("edit_format_version");
+        {
+            let mut s = lock_state(&self.state);
+            s.worker_edit_format = theirs;
+            s.worker_version = hello.str("worker_version").map(str::to_owned);
+        }
         if theirs != Some(u64::from(self.cfg.edit_format_version)) {
             tracing::error!(
                 worker = ?theirs,

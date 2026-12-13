@@ -143,7 +143,9 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
                 std::io::stdin().read_to_string(&mut text)?;
                 let key =
                     AuthKey::parse(&text).ok_or("the auth key is not 32 bytes of base64url")?;
-                let quota = i64::try_from(cfg.default_quota_bytes).unwrap_or(i64::MAX);
+                let quota = notation_server::settings::load(&pool, &cfg)
+                    .await?
+                    .default_quota_bytes;
                 admin::create_admin_with_key(&pool, &name, &key, mode, quota).await?;
                 println!("Admin account {name} created.");
             } else {
@@ -175,7 +177,7 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
                     if u.disabled { " (disabled)" } else { "" },
                     u.used_bytes,
                     u.quota_bytes,
-                    u.devices,
+                    u.device_count,
                 );
             }
             Ok(())
@@ -214,6 +216,7 @@ async fn serve(pool: sqlx::PgPool, cfg: Config) -> Result<(), AnyError> {
     let secret = ServerSecret::load_or_create(&cfg.data_dir).await?;
     let eager = cfg.host_worker_eager;
     let state = AppState::new(pool, cfg).with_server_secret(secret);
+    state.load_settings().await?;
     let workers = std::sync::Arc::clone(&state.workers);
     if eager {
         workers.warm_up().await;

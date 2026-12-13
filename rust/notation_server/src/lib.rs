@@ -15,6 +15,7 @@ pub mod ids;
 pub mod ratelimit;
 pub mod rooms;
 pub mod routes;
+pub mod settings;
 pub mod storemeta;
 pub mod web;
 pub mod worker;

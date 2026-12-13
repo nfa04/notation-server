@@ -18,6 +18,7 @@ use crate::auth::{
 use crate::db::unix_now;
 use crate::error::ApiError;
 use crate::ids::InviteToken;
+use crate::settings::Registration;
 
 const MAX_KEYBAG_BYTES: usize = 64 * 1024;
 
@@ -81,6 +82,10 @@ async fn register(
 ) -> Result<Json<SessionResponse>, ApiError> {
     let username = normalise_username(&req.username).ok_or(ApiError::BadRequest("bad_username"))?;
     limit(&state, &ip, &username)?;
+    let settings = state.settings.get();
+    if settings.registration == Registration::Closed {
+        return Err(ApiError::Forbidden("registration_closed"));
+    }
     let key = AuthKey::parse(&req.auth_key).ok_or(ApiError::BadRequest("bad_auth_key"))?;
     let keybag = decode_keybag(&req.keybag)?;
     let invite = InviteToken::parse(&req.invite).ok_or(ApiError::Forbidden("invalid_invite"))?;
@@ -102,7 +107,7 @@ async fn register(
     {
         return Err(ApiError::Forbidden("invalid_invite"));
     }
-    let quota = i64::try_from(state.cfg.default_quota_bytes).unwrap_or(i64::MAX);
+    let quota = settings.default_quota_bytes;
     let account = insert_account(
         &mut tx,
         &NewAccount {
@@ -182,7 +187,11 @@ async fn login(
     }))
 }
 
-async fn revoke(conn: &mut PgConnection, account: Uuid, device: Uuid) -> Result<bool, sqlx::Error> {
+pub(crate) async fn revoke(
+    conn: &mut PgConnection,
+    account: Uuid,
+    device: Uuid,
+) -> Result<bool, sqlx::Error> {
     let n = sqlx::query(
         "UPDATE devices SET revoked_at = $3 WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL",
     )

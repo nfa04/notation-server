@@ -209,6 +209,28 @@ impl FromRequestParts<AppState> for Authorized {
     }
 }
 
+/// An [`Authorized`] whose account is an admin: no token is 401, a token of an ordinary account is
+/// 403 `forbidden`. Every `/api/admin` handler takes this. The flag is read from the database on
+/// every request, so a demotion or a disabled account takes effect at once.
+#[derive(Clone, Debug)]
+pub struct AdminAuthorized(pub Authorized);
+
+impl FromRequestParts<AppState> for AdminAuthorized {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = Authorized::from_request_parts(parts, state).await?;
+        if auth.account.is_admin {
+            Ok(Self(auth))
+        } else {
+            Err(ApiError::Forbidden("forbidden"))
+        }
+    }
+}
+
 /// Checks a raw device token against the database. The extractor above reads it from the
 /// `Authorization` header; the WebSocket routes may also get it from a subprotocol.
 pub async fn authorize_token(state: &AppState, raw: &str) -> Result<Authorized, ApiError> {

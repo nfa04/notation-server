@@ -1,4 +1,4 @@
-# Notation Server API (phase 1a + device-sync rooms)
+# Notation Server API (phase 1a + device-sync rooms + admin)
 
 All endpoints are under `/api`. Bodies are JSON unless noted. Binary values (keys, keybags,
 tokens) are URL-safe base64 without padding. Timestamps are unix seconds. Errors have the form
@@ -9,11 +9,13 @@ tokens) are URL-safe base64 without padding. Timestamps are unix seconds. Errors
 
 | Status | `error` | Meaning |
 |---|---|---|
-| 400 | `bad_path`, `bad_username`, `bad_auth_key`, `bad_keybag`, `keybag_too_large`, `move_into_itself`, `body_read_failed` | the request is wrong |
+| 400 | `bad_ttl`, `bad_registration`, `bad_quota`, `bad_limit`, `empty_patch`, `confirm_required`, `confirm_mismatch` (admin API), `bad_path`, `bad_username`, `bad_auth_key`, `bad_keybag`, `keybag_too_large`, `move_into_itself`, `body_read_failed` | the request is wrong |
 | 401 | `unauthorized`, `invalid_credentials` | no token, a bad or revoked token, a disabled account; a wrong key or unknown user (the two look the same) |
 | 403 | `invalid_invite` | invite unknown, used, expired or made for another name (not told apart) |
+| 403 | `registration_closed` | an admin closed registration (`/admin/settings`) |
+| 403 | `forbidden` | an `/api/admin` route with the token of an ordinary account |
 | 404 | `not_found` | |
-| 409 | `username_taken`, `path_is_file`, `path_is_directory` | |
+| 409 | `mode_fixed`, `self_protected`, `last_admin` (admin API), `username_taken`, `path_is_file`, `path_is_directory` | |
 | 412 | `precondition_failed` | `If-Match` / `If-None-Match` / `base_version` did not hold |
 | 413 | `file_too_large` | over `MAX_FILE_BYTES` |
 | 429 | `rate_limited` | `Retry-After` says how many seconds; also a full room or too many open sockets (WebSocket routes) |
@@ -32,7 +34,7 @@ revoked.
  "registration": "invite", "max_file_bytes": 67108864}
 ```
 
-`features` also lists `web_app` when the server serves a web build (`WEB_DIR`).
+`registration` is `invite` or `closed` (the runtime setting, see `/admin/settings`). `features` also lists `web_app` when the server serves a web build (`WEB_DIR`).
 
 ### `GET /api/health`
 `ok` (plain text), for container health checks.
@@ -263,6 +265,113 @@ owner, and the server after a restart, get the same one) and different per note 
 | sockets per account | `MAX_SOCKETS_PER_ACCOUNT` (default 32, all rooms together); more: HTTP 429 |
 | liveness | the server sends WebSocket ping frames every 25 s |
 
+## Admin API
+
+Everything under `/api/admin` needs the device token of an **admin** account (`is_admin`): no
+token or a bad one is 401, the token of an ordinary account is 403 `forbidden`. The flag is read
+from the database on every request, so demoting or disabling an admin takes effect at once. Ids are
+the UUIDs the server made (`account_id`, device ids, invite ids). Every change is written to the
+audit log (see below). The same changes are available on the command line (`user set-quota`,
+`user disable`, `invite create`), which share this code and are audited with no actor.
+
+### Users
+
+`GET /api/admin/users` gives `{"users": [user]}`, oldest first, with
+```json
+{"id": "uuid", "username": "alice", "mode": "blind", "is_admin": false, "disabled": false,
+ "quota_bytes": 5368709120, "used_bytes": 1234, "created_at": 1700000000,
+ "last_seen": 1700000500, "device_count": 2}
+```
+`used_bytes` is the sum of the file metadata, `last_seen` the latest of any device (null if none
+ever), `device_count` counts devices that are not revoked. Nothing secret is in it (no hashes,
+tokens or keybags).
+
+`GET /api/admin/users/{id}` is the same object plus `file_count` and `devices`:
+`[{"id", "name", "created_at", "last_seen", "revoked_at"}]` (revoked ones last). 404 for an unknown id.
+
+`PATCH /api/admin/users/{id}` takes any of `{"quota_bytes": n, "disabled": bool, "is_admin": bool}`
+and answers the changed account in the detail form above. An empty body is 400 `empty_patch`; a
+negative quota 400 `bad_quota`. Rules, all 409 and nothing is applied when one is hit:
+
+- `self_protected`: an admin may not disable or demote themselves (their own quota is fine).
+- `last_admin`: the change would leave no enabled admin.
+- `mode_fixed`: `mode` is not changeable. A body that names a different mode than the account's
+  is refused (naming the same one is ignored). Converting a blind account to a transparent one
+  (or back) would need the owner's client to open the keybag and seal it again, and the notes
+  already stored would have to be re-sealed too; that conversion is not built. To change mode, the
+  user makes a new account.
+
+Disabling revokes no token: every request of a disabled account is refused (401) and works again
+when the account is enabled. Open WebSockets are not closed by it.
+
+`DELETE /api/admin/users/{id}/devices/{device_id}` revokes one device of that user (204; 404 when
+the device is not that user's or is already revoked).
+
+`DELETE /api/admin/users/{id}?confirm=<username>` deletes the account: its rows (devices, keybag,
+file metadata) in one transaction, then its files under `DATA_DIR/store/<id>`. 400
+`confirm_required` / `confirm_mismatch` when the name is missing or wrong (nothing happens), 409
+`self_protected` for the admin's own account and `last_admin` for the last enabled admin, 404 for an
+unknown id. Answer: `{"deleted": true, "files_removed": true}`; `files_removed` is false when the
+rows are gone but the directory could not be removed (the server logs it; remove it by hand). The
+name becomes free for a new registration, which starts empty. Invites the account made or used stay
+(their links to it are cleared); the audit log keeps its id.
+
+### Invites
+
+`POST /api/admin/invites` with `{"username": "alice", "grants_admin": false, "ttl_days": 7}` (all
+optional; `username` binds the invite to that name, `ttl_days` is 1 to 365, default 7) answers 201
+```json
+{"id": "uuid", "invite": "<token>", "username": "alice", "grants_admin": false, "expires_at": 1700600000}
+```
+The token is shown **only here** (`Cache-Control: no-store`); the server keeps only its hash.
+`GET /api/admin/invites` gives `{"invites": [{"id", "username", "grants_admin", "created_at",
+"expires_at", "used", "used_at", "created_by"}]}`, newest first, never a token. `DELETE
+/api/admin/invites/{id}` removes an invite, used or not (204; 404 if unknown): it can no longer be
+used.
+
+### Stats
+
+`GET /api/admin/stats`
+```json
+{"version": "0.0.1", "edit_format_version": 1, "uptime_secs": 3600, "users": 12,
+ "total_bytes": 123456, "live_rooms": 1, "sync_rooms": 3, "transparent_rooms": 0,
+ "worker": {"state": "ready", "usable": true, "benched": false, "version": "0.1.0",
+            "edit_format_version": 1, "reason": null}}
+```
+`live_rooms` and `sync_rooms` are the blind rooms with someone in them, `transparent_rooms` the ones
+the host worker hosts. `worker.state` is `not_configured`, `idle` (not started yet), `ready`, `down`
+(crashed, restarting) or `refused` (its edit format differs); `benched` is true while it waits out a
+crash streak; `version` and `edit_format_version` are what the worker said in its last hello;
+`reason` says why no room can be offered, when none can.
+
+### Settings
+
+`GET /api/admin/settings` and `PUT /api/admin/settings` (the keys named in the body are changed,
+the others stay; the answer is all of them):
+```json
+{"registration": "invite", "default_quota_bytes": 5368709120}
+```
+- `registration`: `invite` (a valid invite is needed) or `closed` (nobody can register, even with a
+  valid invite; the invite is not used up and works again once registration is `invite`). Logins,
+  and accounts made on the command line with `admin create --auth-key-stdin`, are not affected.
+  `/api/info` reports it. 400 `bad_registration` for anything else.
+- `default_quota_bytes`: the quota of accounts made from now on; existing accounts keep theirs.
+
+Until an admin sets them, the values come from the environment (`DEFAULT_QUOTA_BYTES`, `invite`).
+They are stored in the `settings` table and read at start.
+
+### Audit log
+
+`GET /api/admin/audit?limit=100` (1 to 1000; more is clamped, 400 `bad_limit` for nonsense) gives
+`{"entries": [{"id", "at", "actor", "actor_username", "action", "target", "target_username"}]}`,
+newest first. `actor` is the admin's account id (null for the command line); `target` is the id of
+what was changed (a setting's name for settings). The usernames are looked up while the accounts
+exist and are null after. Actions: `user.set_quota`, `user.disable`, `user.enable`,
+`user.make_admin`, `user.remove_admin`, `user.delete`, `device.revoke`, `invite.create`,
+`invite.delete`, `settings.update`. A request that changes nothing or is refused writes nothing.
+No address and no values (not the quota, not the invite) are recorded. The log is kept until you
+trim the table yourself.
+
 ## Rate limits
 
 `register` and `login` take one token from a bucket for the client address and one for the
@@ -274,7 +383,7 @@ last `X-Forwarded-For` entry.
 
 `DATABASE_URL` (required), `DATA_DIR` (default `data`), `BIND` (default `127.0.0.1:8080`),
 `MAX_FILE_BYTES` (64 MiB), `DEFAULT_QUOTA_BYTES` (5 GiB), `TRUST_PROXY`, `RATE_IP_PER_MIN`,
-`RATE_ACCOUNT_PER_MIN`, `MAX_SOCKETS_PER_ACCOUNT` (32). Migrations run at start.
+`RATE_ACCOUNT_PER_MIN`, `MAX_SOCKETS_PER_ACCOUNT` (32). Migrations run at start. `DEFAULT_QUOTA_BYTES` is only the starting value of the `default_quota_bytes` setting.
 
 Host worker: `HOST_WORKER_BIN` (path of the `host_worker` executable; without it transparent rooms
 answer 503 and are not listed in `/api/info`), `HOST_WORKER_EAGER=1` (start it at server start so

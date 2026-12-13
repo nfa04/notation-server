@@ -26,7 +26,7 @@ pub async fn info(State(state): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "edit_format_version": EDIT_FORMAT_VERSION,
         "features": features,
-        "registration": "invite",
+        "registration": state.settings.get().registration.as_str(),
         "max_file_bytes": state.cfg.max_file_bytes,
     }))
 }

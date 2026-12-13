@@ -15,7 +15,7 @@ pub mod ws;
 
 pub use host::{
     JoinError, JoinRequest, PeerOut, PeerSession, SavedEvent, SavedFn, SavedOutcome, Unavailable,
-    WorkerConfig, Workers,
+    WorkerConfig, WorkerStatus, Workers,
 };
 pub use launch::{BoxFuture, Launched, Launcher, ProcessLauncher};
 pub use meta::ServerSecret;

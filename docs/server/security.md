@@ -31,7 +31,8 @@ either mode (the folder layout is part of the sync design).
   SHA-256 is stored; lookups compare the stored hash in constant time. A token can be revoked
   (logout, `DELETE /devices/{id}`); disabling an account stops all its tokens at once.
 - Registration needs an invite: one use, expiry, optionally bound to a username, optionally
-  granting admin. Invalid, used and expired invites give the same answer.
+  granting admin. Invalid, used and expired invites give the same answer. An admin can close
+  registration altogether (`/api/admin/settings`).
 
 ## Isolation
 
@@ -51,6 +52,28 @@ either mode (the folder layout is part of the sync design).
   account row, so parallel writes cannot together exceed the quota. If the database fails
   after the rename, the file on disk is ahead of the metadata until its next write; usage is
   always computed from the metadata, never from the disk.
+
+## Admin API
+
+- Every `/api/admin` handler takes the `AdminAuthorized` extractor, which wraps `Authorized` and
+  then requires `is_admin`, read from the database on every request (a demotion, or disabling
+  the account, applies to the next request). None: 401. Ordinary account: 403 `forbidden`. Tests
+  send every admin route with no token, a malformed token, an ordinary token and an admin token.
+- An admin is a powerful account but not a reader: the API shows usage and metadata, never file
+  contents, keybags, hashes or tokens. In a transparent account the server could read notes
+  anyway (see the top); in a blind one it cannot, and an admin cannot either.
+- Safety rules (409): an admin cannot disable, demote or delete themselves, and nothing can
+  remove the last enabled admin (checked under row locks, so two admins cannot do it to each other
+  at once). The mode of an account cannot be changed (`mode_fixed`): converting needs the owner's
+  client to re-seal the keybag and the notes.
+- Deleting an account needs `?confirm=<username>`; rows go in one transaction, then the account's
+  directory is removed. Other accounts' rows and directories are not touched; the isolation tests
+  run again after a deletion.
+- Invite tokens are shown once, when created (`no-store`); only their hash is stored, so the list
+  shows ids, bound names, expiry and use, never tokens.
+- Audit log (`audit_log`): actor account id, action, target id, time. No address and no content or
+  values. Written in the same transaction as the change, so a change without its line cannot happen.
+  Admin routes are not rate limited; they sit behind a device token that only an admin has.
 
 ## Rate limits and privacy
 
@@ -115,4 +138,4 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
 
 ## Not in this phase
 
-TLS (run behind a reverse proxy such as Caddy), sharing between accounts (a room admits only its owner's devices), the blind-mode relay fallback, the admin HTTP API, and the wire-format vectors with the app.
+TLS (run behind a reverse proxy such as Caddy), sharing between accounts (a room admits only its owner's devices), the blind-mode relay fallback, converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.

@@ -3,6 +3,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, FromRequestParts};
@@ -14,6 +15,7 @@ use crate::config::Config;
 use crate::ratelimit::RateLimiter;
 use crate::rooms::{Limits, Rooms};
 use crate::routes;
+use crate::settings::{Settings, SettingsCell};
 use crate::worker::meta::record_saved;
 use crate::worker::{
     BoxFuture, Launcher, ProcessLauncher, SavedFn, ServerSecret, WorkerConfig, Workers,
@@ -31,6 +33,10 @@ pub struct AppState {
     /// The secret the live-room secrets are derived from; None until `serve` (or a test) sets it,
     /// and then transparent rooms answer 503.
     pub server_secret: Option<Arc<ServerSecret>>,
+    /// Runtime settings (registration, default quota); `load_settings` reads the stored ones.
+    pub settings: Arc<SettingsCell>,
+    /// When this process started (for the admin stats).
+    pub started: Instant,
 }
 
 impl AppState {
@@ -45,6 +51,8 @@ impl AppState {
             rooms: Rooms::new(limits),
             workers,
             server_secret: None,
+            settings: Arc::new(SettingsCell::new(Settings::defaults(&cfg))),
+            started: Instant::now(),
             ip_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_ip_per_min)),
             account_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_account_per_min)),
             cfg: Arc::new(cfg),
@@ -54,6 +62,13 @@ impl AppState {
     pub fn with_server_secret(mut self, secret: ServerSecret) -> Self {
         self.server_secret = Some(Arc::new(secret));
         self
+    }
+
+    /// Reads the stored settings into memory (at start; until then the defaults apply).
+    pub async fn load_settings(&self) -> Result<(), crate::error::ApiError> {
+        let stored = crate::settings::load(&self.db, &self.cfg).await?;
+        self.settings.set(stored);
+        Ok(())
     }
 
     /// The same state with another worker supervisor (tests use a fake worker).
@@ -133,6 +148,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(routes::info::health))
         .merge(routes::account::routes())
         .merge(routes::rooms::routes())
+        .nest("/admin", routes::admin::routes())
         .nest("/store", routes::store::routes())
         .fallback(api_not_found);
     let app = Router::new().nest("/api", api);
