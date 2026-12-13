@@ -1,0 +1,16 @@
+# HTTPS in front of the server (compose profile "https"): Caddy fetches and renews the
+# certificate for $DOMAIN by itself (ports 80 and 443 must reach this machine, and the DNS name
+# must point at it). WebSockets (device sync and live sessions) pass through without any setting.
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+
+	# Caddy puts the client's address in X-Forwarded-For; the server (TRUST_PROXY=1) uses it
+	# for its rate limits.
+	reverse_proxy notation-server:8080
+}

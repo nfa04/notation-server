@@ -1,0 +1,10 @@
+# Plain http on this machine only (compose profile "local"): http://localhost:8080.
+# No certificate, no HSTS. Browsers treat localhost as a secure context, so the web app works.
+{
+	auto_https off
+}
+
+:80 {
+	encode zstd gzip
+	reverse_proxy notation-server:8080
+}

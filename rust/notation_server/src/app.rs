@@ -133,6 +133,18 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(routes::info::health))
         .merge(routes::account::routes())
         .merge(routes::rooms::routes())
-        .nest("/store", routes::store::routes());
-    Router::new().nest("/api", api).with_state(state)
+        .nest("/store", routes::store::routes())
+        .fallback(api_not_found);
+    let app = Router::new().nest("/api", api);
+    // The web app answers everything that is not `/api` (never shadowing it).
+    let app = match &state.cfg.web_dir {
+        Some(dir) => app.fallback_service(crate::web::web_router(dir)),
+        None => app,
+    };
+    app.with_state(state)
+}
+
+/// An unknown path under `/api` is a JSON 404, never the web app's index page.
+async fn api_not_found() -> crate::error::ApiError {
+    crate::error::ApiError::NotFound
 }

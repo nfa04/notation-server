@@ -32,6 +32,8 @@ revoked.
  "registration": "invite", "max_file_bytes": 67108864}
 ```
 
+`features` also lists `web_app` when the server serves a web build (`WEB_DIR`).
+
 ### `GET /api/health`
 `ok` (plain text), for container health checks.
 

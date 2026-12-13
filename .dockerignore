@@ -1,0 +1,12 @@
+.git
+.github
+.env
+target
+**/target
+host_worker/build
+host_worker/.dart_tool
+host_worker/pubspec_overrides.yaml
+docs
+web
+*.md
+!rust/**/*.md

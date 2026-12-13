@@ -7,3 +7,4 @@ host_worker/build/
 
 # local development against the app checkout (never committed)
 host_worker/pubspec_overrides.yaml
+/web/

@@ -22,6 +22,8 @@ pub struct Config {
     pub host_worker_eager: bool,
     /// Rooms the worker may host at once (`HOST_WORKER_MAX_ROOMS`).
     pub host_worker_max_rooms: u32,
+    /// A built web app to serve at `/` (`WEB_DIR`); unset means the server speaks only `/api`.
+    pub web_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +64,9 @@ impl Config {
             host_worker_eager: number("HOST_WORKER_EAGER", 0)? != 0,
             host_worker_max_rooms: u32::try_from(number("HOST_WORKER_MAX_ROOMS", 64)?)
                 .map_err(|_| ConfigError::BadNumber("HOST_WORKER_MAX_ROOMS"))?,
+            web_dir: std::env::var_os("WEB_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
         })
     }
 

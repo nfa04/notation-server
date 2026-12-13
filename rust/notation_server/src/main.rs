@@ -41,6 +41,8 @@ enum Command {
     },
     /// Says what to back up.
     Backup,
+    /// Exits 0 when the server on this machine answers /api/health (for container health checks).
+    Healthcheck,
 }
 
 #[derive(Subcommand)]
@@ -104,6 +106,11 @@ async fn main() -> ExitCode {
 type AnyError = Box<dyn std::error::Error>;
 
 async fn run(cli: Cli) -> Result<(), AnyError> {
+    if matches!(cli.command, Command::Healthcheck) {
+        let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+        let outcome = notation_server::healthcheck::probe(&bind).await;
+        return outcome.map_err(Into::into);
+    }
     let cfg = Config::from_env()?;
     if matches!(cli.command, Command::Backup) {
         println!("Back up both of these together:");
@@ -118,7 +125,7 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
     db::migrate(&pool).await?;
     match cli.command {
         Command::Serve => serve(pool, cfg).await,
-        Command::Backup => Ok(()),
+        Command::Backup | Command::Healthcheck => Ok(()),
         Command::Admin {
             command:
                 AdminCommand::Create {

@@ -18,6 +18,9 @@ pub async fn info(State(state): State<AppState>) -> Json<Value> {
     if state.transparent_rooms_usable() {
         features.push("transparent_rooms");
     }
+    if state.cfg.web_dir.is_some() {
+        features.push("web_app");
+    }
     Json(json!({
         "name": "notation-server",
         "version": env!("CARGO_PKG_VERSION"),

@@ -10,11 +10,13 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod fsstore;
+pub mod healthcheck;
 pub mod ids;
 pub mod ratelimit;
 pub mod rooms;
 pub mod routes;
 pub mod storemeta;
+pub mod web;
 pub mod worker;
 
 /// The edit-format version this server speaks (constant until the host worker exists).

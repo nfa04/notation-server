@@ -525,6 +525,7 @@ fn lazy_state() -> AppState {
         host_worker_bin: None,
         host_worker_eager: false,
         host_worker_max_rooms: 8,
+        web_dir: None,
     };
     AppState::new(pool, cfg)
 }
