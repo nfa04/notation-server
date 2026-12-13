@@ -1,0 +1,62 @@
+{
+  "about": "Notation Server sign-in vectors: see docs/notation-server-sign-in.md",
+  "argon2id": {
+    "memory_kib": 65536,
+    "iterations": 3,
+    "parallelism": 1,
+    "hash_length": 32,
+    "version": "0x13"
+  },
+  "salt": "sha256(\"notation-server salt v1\" \\n address \\n username)",
+  "hkdf": {
+    "hash": "sha256",
+    "salt": "",
+    "auth_info": "notation-server auth v1",
+    "keybag_info": "notation-server keybag v1",
+    "length": 32
+  },
+  "cases": [
+    {
+      "name": "ascii",
+      "input": {
+        "address": "Notes.Example.org/",
+        "username": "Alice",
+        "password_utf8_hex": "636f727265637420686f727365206261747465727920737461706c65"
+      },
+      "address_normalised": "https://notes.example.org",
+      "username_normalised": "alice",
+      "salt_hex": "89598824d1cd6e4c4a598960d376b493e464f08845ef9cf8ad783ce8c9f14654",
+      "argon2id_hex": "4335875153a0b3f7d9fa02ae5f58f1f4e2ef089486cffd2b1690f2d942f3cbce",
+      "auth_key": "C0w1tE-c8By691wLoTp8fvrslnQZRJGmfy-L7G6tjcs",
+      "keybag_key_hex": "8bafaf17b6d352a5ac9c024d1fbbaa4d94b4db5d8d77cb403b9ad97feb321e7b",
+      "keybag": {
+        "profile_secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "plain_json": "{\"v\":1,\"profile_secret\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"}",
+        "aad": "notation-server-keybag-v1|alice",
+        "nonce_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b",
+        "sealed_b64url": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7SV8SxRdVcI-F_fQJAAhxJzPSKSHtKEuEZpN_zuj_ClJF21A5IlcbQGrZ8PIqWkghBFmCCFouIRj1pNV6aiEyHXY6S0NAOTILwmMeJhv3G06qhsAHHc8"
+      }
+    },
+    {
+      "name": "unicode-port",
+      "input": {
+        "address": "https://example.org:8443/notation",
+        "username": "bob_2",
+        "password_utf8_hex": "70c3a4737377c3b6726420e697a5e69cace8aa9e20f09f9982"
+      },
+      "address_normalised": "https://example.org:8443/notation",
+      "username_normalised": "bob_2",
+      "salt_hex": "df74fc73d80b108fc2841b3890828edfe533b17155f96bfb20146a9d8670f609",
+      "argon2id_hex": "87ecca3af8f2d6300724751bd965cf2ae877dc439a604778509ed5b67ab6e17c",
+      "auth_key": "1VcD0Ycl5qKpl59IU9dmynhrTZxAF3eNl-PNjbV0UI8",
+      "keybag_key_hex": "2ef289943681cecca0e55b2f40e88eb6dc28fd64c566496553ff9deadb0e7b7d",
+      "keybag": {
+        "profile_secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "plain_json": "{\"v\":1,\"profile_secret\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"}",
+        "aad": "notation-server-keybag-v1|bob_2",
+        "nonce_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b",
+        "sealed_b64url": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7bHXRJKPB-_B5S3knvE7aqi9ZGUzFWnZdZCTIfpyM-lTK8XfyCWRqsaqiVCxFHeE6QrwybaZ9s0s7Pebv0nH-BV5TM6v0FldeWLY7fypPHWLawW-Ja-I"
+      }
+    }
+  ]
+}
