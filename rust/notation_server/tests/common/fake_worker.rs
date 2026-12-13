@@ -30,6 +30,8 @@ pub struct Fake {
     pub fail_launch: AtomicBool,
     pub silent: AtomicBool,
     pub write_bytes: AtomicUsize,
+    /// Whether `save` also writes `write_bytes` bytes to the note's file (as the real worker does).
+    pub write_on_save: std::sync::atomic::AtomicBool,
     pub root: Mutex<Option<PathBuf>>,
     current: Mutex<Option<CancellationToken>>,
 }
@@ -43,6 +45,7 @@ impl Fake {
             fail_launch: AtomicBool::new(false),
             silent: AtomicBool::new(false),
             write_bytes: AtomicUsize::new(5),
+            write_on_save: std::sync::atomic::AtomicBool::new(false),
             root: Mutex::new(None),
             current: Mutex::new(None),
         })
@@ -168,6 +171,13 @@ where
             "frame" => {
                 if m.body == b"save" {
                     if let Some(path) = paths.get(&room) {
+                        if fake.write_on_save.load(Ordering::SeqCst) {
+                            let root = fake.root.lock().unwrap().clone();
+                            if let Some(root) = root {
+                                let size = fake.write_bytes.load(Ordering::SeqCst);
+                                let _ = std::fs::write(root.join(path), vec![b'n'; size]);
+                            }
+                        }
                         out.push(reply(
                             "saved",
                             json!({"room": room, "path": path, "size": 5}),

@@ -572,6 +572,9 @@ async fn a_write_over_the_quota_is_refused_and_ends_the_room() {
     app.fake
         .write_bytes
         .store(500, std::sync::atomic::Ordering::SeqCst);
+    app.fake
+        .write_on_save
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut c = ws(&app, "/api/room/a.uninote", &token)
         .await
         .expect("upgrade");
