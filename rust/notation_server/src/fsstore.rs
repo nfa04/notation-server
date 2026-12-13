@@ -80,7 +80,10 @@ pub async fn clean_tmp(tmp_dir: &Path) {
 
 fn escapes(root: &Path, p: &Path) -> io::Error {
     tracing::warn!(root = %root.display(), "path left the account directory");
-    io::Error::new(io::ErrorKind::PermissionDenied, format!("outside root: {}", p.display()))
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("outside root: {}", p.display()),
+    )
 }
 
 /// Where the file for `path` goes: makes the directories on the way and checks, on the resolved
@@ -176,7 +179,11 @@ mod tests {
 
         let mut w = AtomicWriter::create(&tmp).await.unwrap();
         w.write(b"second").await.unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"hello world", "old content until finish");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"hello world",
+            "old content until finish"
+        );
         w.finish(&dest).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"second");
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "no temp left");

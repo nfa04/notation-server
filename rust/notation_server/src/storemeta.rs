@@ -38,7 +38,7 @@ fn tree_etag(items: &mut [(String, String)]) -> String {
         h.update(p.as_bytes());
         h.update([0]);
         h.update(e.as_bytes());
-        h.update([b'\n']);
+        h.update(b"\n");
     }
     hex(&h.finalize())
 }
@@ -163,8 +163,15 @@ mod tests {
             row("z", 8, "e4"),
         ];
         let s = summarize("", &rows);
-        let names: Vec<_> = s.entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.size)).collect();
-        assert_eq!(names, vec![("a.txt", false, 1), ("d", true, 6), ("z", false, 8)]);
+        let names: Vec<_> = s
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_dir, e.size))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("a.txt", false, 1), ("d", true, 6), ("z", false, 8)]
+        );
         let inner = summarize("d/", &rows);
         let names: Vec<_> = inner.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["sub", "x"]);

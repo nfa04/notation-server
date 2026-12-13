@@ -282,7 +282,13 @@ mod tests {
 
     #[test]
     fn accepts_normal_paths() {
-        for ok in ["a", "a/b", "dir/some file.txt", ".notation-sync/x/y", "ü/日本"] {
+        for ok in [
+            "a",
+            "a/b",
+            "dir/some file.txt",
+            ".notation-sync/x/y",
+            "ü/日本",
+        ] {
             assert!(StorePath::parse(ok).is_ok(), "{ok}");
         }
         assert!(StorePath::parse_dir("").is_ok());
@@ -305,14 +311,8 @@ mod tests {
         for (s, e) in cases {
             assert_eq!(StorePath::parse(s), Err(e), "{s:?}");
         }
-        assert_eq!(
-            StorePath::parse(&"x".repeat(2000)),
-            Err(PathError::TooLong)
-        );
-        assert_eq!(
-            StorePath::parse(&"x".repeat(300)),
-            Err(PathError::TooLong)
-        );
+        assert_eq!(StorePath::parse(&"x".repeat(2000)), Err(PathError::TooLong));
+        assert_eq!(StorePath::parse(&"x".repeat(300)), Err(PathError::TooLong));
     }
 
     #[test]
@@ -330,7 +330,11 @@ mod tests {
         assert!(StorePath::parse("a").unwrap().ancestors().is_empty());
         assert!(StorePath::parse("a").unwrap().contains(&p));
         assert!(!StorePath::parse("a/b/c/d").unwrap().contains(&p));
-        assert!(!StorePath::parse("a/bc").unwrap().contains(&StorePath::parse("a/b").unwrap()));
+        assert!(
+            !StorePath::parse("a/bc")
+                .unwrap()
+                .contains(&StorePath::parse("a/b").unwrap())
+        );
     }
 
     #[test]

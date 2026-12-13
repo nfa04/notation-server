@@ -108,7 +108,9 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
         println!("Back up both of these together:");
         println!("  1. the database: pg_dump --format=custom \"$DATABASE_URL\" > notation.dump");
         println!("  2. the files:    {}", cfg.data_dir.display());
-        println!("Restore the database with pg_restore, put the data directory back, then start the server.");
+        println!(
+            "Restore the database with pg_restore, put the data directory back, then start the server."
+        );
         return Ok(());
     }
     let pool = db::connect(&cfg.database_url, None).await?;
@@ -131,12 +133,14 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
                 let mode = Mode::parse(&mode).ok_or("mode is blind or transparent")?;
                 let mut text = String::new();
                 std::io::stdin().read_to_string(&mut text)?;
-                let key = AuthKey::parse(&text).ok_or("the auth key is not 32 bytes of base64url")?;
+                let key =
+                    AuthKey::parse(&text).ok_or("the auth key is not 32 bytes of base64url")?;
                 let quota = i64::try_from(cfg.default_quota_bytes).unwrap_or(i64::MAX);
                 admin::create_admin_with_key(&pool, &name, &key, mode, quota).await?;
                 println!("Admin account {name} created.");
             } else {
-                let ttl = admin::parse_duration(&expires).ok_or("bad --expires (use 90m, 12h, 7d)")?;
+                let ttl =
+                    admin::parse_duration(&expires).ok_or("bad --expires (use 90m, 12h, 7d)")?;
                 let token = admin::create_invite(&pool, ttl, true, Some(&name)).await?;
                 println!("Admin invite for {name} (works once, expires in {expires}):");
                 println!("{}", token.expose());
@@ -183,7 +187,10 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
             command: UserCommand::Disable { username, enable },
         } => {
             if admin::set_disabled(&pool, &username, !enable).await? {
-                println!("{username} is now {}.", if enable { "enabled" } else { "disabled" });
+                println!(
+                    "{username} is now {}.",
+                    if enable { "enabled" } else { "disabled" }
+                );
                 Ok(())
             } else {
                 Err("no such user".into())

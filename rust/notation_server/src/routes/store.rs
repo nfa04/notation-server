@@ -28,13 +28,9 @@ use crate::app::AppState;
 use crate::auth::Authorized;
 use crate::db::unix_now;
 use crate::error::ApiError;
-use crate::fsstore::{
-    AtomicWriter, dest_path, existing_path, prune_empty_parents, remove_entry,
-};
+use crate::fsstore::{AtomicWriter, dest_path, existing_path, prune_empty_parents, remove_entry};
 use crate::ids::StorePath;
-use crate::storemeta::{
-    content_etag, fetch_below, fetch_file, like_prefix, summarize,
-};
+use crate::storemeta::{content_etag, fetch_below, fetch_file, like_prefix, summarize};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -75,7 +71,12 @@ enum Precondition {
 }
 
 fn precondition(headers: &HeaderMap) -> Precondition {
-    let text = |name| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    };
     if let Some(v) = text(header::IF_MATCH) {
         if v == "*" {
             return Precondition::Exists;
@@ -111,16 +112,19 @@ async fn lock_account(conn: &mut PgConnection, id: Uuid) -> Result<i64, ApiError
 }
 
 /// Fails with a conflict when a directory on the way to `path` is a file, or `path` is a directory.
-async fn check_shape(conn: &mut PgConnection, account: Uuid, path: &StorePath) -> Result<(), ApiError> {
+async fn check_shape(
+    conn: &mut PgConnection,
+    account: Uuid,
+    path: &StorePath,
+) -> Result<(), ApiError> {
     let anc = path.ancestors();
     if !anc.is_empty() {
-        let hit: Option<(i32,)> = sqlx::query_as(
-            "SELECT 1 FROM files WHERE account_id = $1 AND path = ANY($2) LIMIT 1",
-        )
-        .bind(account)
-        .bind(anc)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let hit: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM files WHERE account_id = $1 AND path = ANY($2) LIMIT 1")
+                .bind(account)
+                .bind(anc)
+                .fetch_optional(&mut *conn)
+                .await?;
         if hit.is_some() {
             return Err(ApiError::Conflict("path_is_file"));
         }
@@ -373,13 +377,12 @@ async fn rename(
     }
     let anc = to.ancestors();
     if !anc.is_empty() {
-        let hit: Option<(i32,)> = sqlx::query_as(
-            "SELECT 1 FROM files WHERE account_id = $1 AND path = ANY($2) LIMIT 1",
-        )
-        .bind(account)
-        .bind(anc)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let hit: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM files WHERE account_id = $1 AND path = ANY($2) LIMIT 1")
+                .bind(account)
+                .bind(anc)
+                .fetch_optional(&mut *tx)
+                .await?;
         if hit.is_some() {
             return Err(ApiError::Conflict("path_is_file"));
         }

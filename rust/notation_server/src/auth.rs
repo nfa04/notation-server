@@ -94,7 +94,11 @@ pub fn clean_device_name(s: Option<&str>) -> String {
         .take(64)
         .collect();
     let n = n.trim();
-    if n.is_empty() { "device".to_owned() } else { n.to_owned() }
+    if n.is_empty() {
+        "device".to_owned()
+    } else {
+        n.to_owned()
+    }
 }
 
 /// What a new account is made from.
@@ -218,15 +222,14 @@ impl FromRequestParts<AppState> for Authorized {
         }
         let mode = Mode::parse(&mode).ok_or(ApiError::Internal)?;
         let now = unix_now();
-        if last_seen.is_none_or(|t| t < now - 60) {
-            if let Err(e) = sqlx::query("UPDATE devices SET last_seen = $2 WHERE id = $1")
+        if last_seen.is_none_or(|t| t < now - 60)
+            && let Err(e) = sqlx::query("UPDATE devices SET last_seen = $2 WHERE id = $1")
                 .bind(device)
                 .bind(now)
                 .execute(&state.db)
                 .await
-            {
-                tracing::warn!(error = %e, "could not update last_seen");
-            }
+        {
+            tracing::warn!(error = %e, "could not update last_seen");
         }
         Ok(Self {
             account: AccountInfo {

@@ -79,8 +79,7 @@ async fn register(
     ClientIp(ip): ClientIp,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    let username =
-        normalise_username(&req.username).ok_or(ApiError::BadRequest("bad_username"))?;
+    let username = normalise_username(&req.username).ok_or(ApiError::BadRequest("bad_username"))?;
     limit(&state, &ip, &username)?;
     let key = AuthKey::parse(&req.auth_key).ok_or(ApiError::BadRequest("bad_auth_key"))?;
     let keybag = decode_keybag(&req.keybag)?;
@@ -157,9 +156,9 @@ async fn login(
     .fetch_optional(&state.db)
     .await?;
     // An unknown name costs the same work as a wrong key.
-    let (salt, hash) = row
-        .as_ref()
-        .map_or((vec![0u8; 16], vec![0u8; 32]), |r| (r.1.clone(), r.2.clone()));
+    let (salt, hash) = row.as_ref().map_or((vec![0u8; 16], vec![0u8; 32]), |r| {
+        (r.1.clone(), r.2.clone())
+    });
     let good = key.verify(&salt, &hash);
     let (id, _, _, mode, is_admin, disabled) = row.ok_or(ApiError::InvalidCredentials)?;
     if !good || disabled {
@@ -183,11 +182,7 @@ async fn login(
     }))
 }
 
-async fn revoke(
-    conn: &mut PgConnection,
-    account: Uuid,
-    device: Uuid,
-) -> Result<bool, sqlx::Error> {
+async fn revoke(conn: &mut PgConnection, account: Uuid, device: Uuid) -> Result<bool, sqlx::Error> {
     let n = sqlx::query(
         "UPDATE devices SET revoked_at = $3 WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL",
     )
@@ -200,12 +195,14 @@ async fn revoke(
     Ok(n > 0)
 }
 
-async fn logout(
-    State(state): State<AppState>,
-    auth: Authorized,
-) -> Result<StatusCode, ApiError> {
+async fn logout(State(state): State<AppState>, auth: Authorized) -> Result<StatusCode, ApiError> {
     let mut conn = state.db.acquire().await?;
-    revoke(&mut conn, auth.account.id.as_uuid(), auth.device_id.as_uuid()).await?;
+    revoke(
+        &mut conn,
+        auth.account.id.as_uuid(),
+        auth.device_id.as_uuid(),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -302,4 +299,3 @@ async fn put_keybag(
     let (version,) = row.ok_or(ApiError::PreconditionFailed)?;
     Ok(Json(serde_json::json!({ "version": version })))
 }
-
