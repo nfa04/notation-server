@@ -43,7 +43,7 @@ services:
       RUST_LOG: ${RUST_LOG:-notation_server=info}
     volumes:
       - data:/data
-      - ${WEB_PATH:-./web}:/srv/web:ro
+      - ${WEB_PATH:-./web}:/srv/web:ro,z
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -72,7 +72,7 @@ services:
       - "443:443"
       - "443:443/udp"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
       - caddy_data:/data
       - caddy_config:/config
 
@@ -86,7 +86,7 @@ services:
     ports:
       - "127.0.0.1:${LOCAL_PORT:-8080}:80"
     volumes:
-      - ./Caddyfile.local:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile.local:/etc/caddy/Caddyfile:ro,z
 
 volumes:
   pgdata:
