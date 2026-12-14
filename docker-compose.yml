@@ -49,6 +49,13 @@ services:
     cap_drop:
       - ALL
     stop_grace_period: 30s
+    # Declared here as well as in the Dockerfile: podman builds OCI images, which drop HEALTHCHECK.
+    healthcheck:
+      test: ["CMD", "notation-server", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     # No published ports: the proxy below is the only way in.
 
   caddy:
