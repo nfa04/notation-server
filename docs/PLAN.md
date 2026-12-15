@@ -108,7 +108,7 @@ Decisions (2026-12-08 to 12-13):
 | 1. Server base | Rust + Postgres: accounts, invites, tokens, keybag, store, quotas, CLI, rate limits; vectors; app sign-in + storage provider | 3–4 wk |
 | 2. Transparent host | host worker (headless sessions, IPC, file writes, offline edit applying), Rust rooms that pass frames to it, resume, admission, supervision, version check | 3–4 wk |
 | 3. Blind mode | sequencing, op log, snapshots, watermark; the app's blind guest mode; fallback path | 3–4 wk |
-| 4. Sharing | ACL, account keys, sealed shares, provider, live editing on shared notes | 2–3 wk |
+| 4. Sharing | ACL, account keys, sealed shares, provider, live editing on shared notes. **4a built (branch phase4a-sharing): server-side shares between accounts, transparent owners only, `docs/server/api.md`. 4b (sealed shares for blind owners) and live editing on shared notes: open** | 2–3 wk |
 | 5. Admin + web app | admin API + tab, serving the web build, image/CI, docs | 1.5–2 wk |
 | 6. Hardening | security review, fuzzing, cross-account tests, upgrade test, CI green | 1–2 wk |
 | **Total** | | **~17–24 weeks (4–6 months)** |

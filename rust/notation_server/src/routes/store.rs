@@ -29,6 +29,7 @@ use crate::auth::Authorized;
 use crate::db::unix_now;
 use crate::error::ApiError;
 use crate::fsstore::{AtomicWriter, dest_path, existing_path, prune_empty_parents, remove_entry};
+use crate::ids::AccountId;
 use crate::ids::StorePath;
 use crate::storemeta::{content_etag, fetch_below, fetch_file, like_prefix, summarize};
 
@@ -40,8 +41,41 @@ pub fn routes() -> Router<AppState> {
         .route("/move", post(rename))
 }
 
-fn account_root(state: &AppState, auth: &Authorized) -> PathBuf {
-    state.cfg.store_dir().join(auth.account.id.to_string())
+fn account_root(state: &AppState, owner: AccountId) -> PathBuf {
+    state.cfg.store_dir().join(owner.to_string())
+}
+
+/// Names the share a change is made through (the shared store routes): the change is refused
+/// (404) when, once the owner's account is locked, the share is no longer accepted, no longer
+/// writable, or either account is disabled. Ending a share therefore stops writes that were
+/// already on their way.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShareGuard {
+    pub share: Uuid,
+    pub grantee: Uuid,
+}
+
+impl ShareGuard {
+    async fn check(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
+        let live: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM shares s \
+             JOIN accounts o ON o.id = s.owner_id JOIN accounts g ON g.id = s.grantee_id \
+             WHERE s.id = $1 AND s.grantee_id = $2 AND s.accepted AND s.role = 'write' \
+               AND NOT o.disabled AND NOT g.disabled",
+        )
+        .bind(self.share)
+        .bind(self.grantee)
+        .fetch_optional(conn)
+        .await?;
+        live.map(|_| ()).ok_or(ApiError::NotFound)
+    }
+}
+
+async fn check_guard(conn: &mut PgConnection, guard: Option<ShareGuard>) -> Result<(), ApiError> {
+    match guard {
+        Some(g) => g.check(conn).await,
+        None => Ok(()),
+    }
 }
 
 fn parse_path(s: &str) -> Result<StorePath, ApiError> {
@@ -152,8 +186,26 @@ async fn list(
     Query(q): Query<DirQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let dir = parse_dir(q.dir.as_deref().unwrap_or(""))?;
+    let entries = list_entries(&state, auth.account.id, &dir).await?;
+    Ok(Json(json!({ "dir": dir.as_str(), "entries": entries })))
+}
+
+pub(crate) fn parse_rel_dir(s: &str) -> Result<StorePath, ApiError> {
+    parse_dir(s)
+}
+
+pub(crate) fn parse_rel_path(s: &str) -> Result<StorePath, ApiError> {
+    parse_path(s)
+}
+
+/// The entries directly in `dir` of `owner`'s store.
+pub(crate) async fn list_entries(
+    state: &AppState,
+    owner: AccountId,
+    dir: &StorePath,
+) -> Result<Vec<Value>, ApiError> {
     let mut conn = state.db.acquire().await?;
-    let rows = fetch_below(&mut conn, auth.account.id.as_uuid(), &dir.prefix()).await?;
+    let rows = fetch_below(&mut conn, owner.as_uuid(), &dir.prefix()).await?;
     let entries: Vec<Value> = summarize(&dir.prefix(), &rows)
         .entries
         .into_iter()
@@ -166,7 +218,7 @@ async fn list(
             })
         })
         .collect();
-    Ok(Json(json!({ "dir": dir.as_str(), "entries": entries })))
+    Ok(entries)
 }
 
 /// One token for the directory itself (key `""`) and one for each entry directly in it.
@@ -176,8 +228,16 @@ async fn stamps(
     Query(q): Query<DirQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let dir = parse_dir(q.dir.as_deref().unwrap_or(""))?;
+    stamps_of(&state, auth.account.id, &dir).await
+}
+
+pub(crate) async fn stamps_of(
+    state: &AppState,
+    owner: AccountId,
+    dir: &StorePath,
+) -> Result<Json<Value>, ApiError> {
     let mut conn = state.db.acquire().await?;
-    let rows = fetch_below(&mut conn, auth.account.id.as_uuid(), &dir.prefix()).await?;
+    let rows = fetch_below(&mut conn, owner.as_uuid(), &dir.prefix()).await?;
     let sum = summarize(&dir.prefix(), &rows);
     let mut map = serde_json::Map::new();
     if let Some(e) = sum.dir_etag {
@@ -196,9 +256,18 @@ async fn read(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let path = parse_path(&p)?;
+    read_file(&state, auth.account.id, &path, &headers).await
+}
+
+pub(crate) async fn read_file(
+    state: &AppState,
+    owner: AccountId,
+    path: &StorePath,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
     let row = {
         let mut conn = state.db.acquire().await?;
-        fetch_file(&mut conn, auth.account.id.as_uuid(), path.as_str()).await?
+        fetch_file(&mut conn, owner.as_uuid(), path.as_str()).await?
     };
     let (_, _, etag) = row.ok_or(ApiError::NotFound)?;
     let cached = headers
@@ -210,7 +279,7 @@ async fn read(
         resp.headers_mut().insert(header::ETAG, etag_header(&etag)?);
         return Ok(resp);
     }
-    let disk = existing_path(&account_root(&state, &auth), &path)
+    let disk = existing_path(&account_root(state, owner), path)
         .await?
         .ok_or(ApiError::NotFound)?;
     let file = fs::File::open(&disk).await?;
@@ -234,9 +303,20 @@ async fn write(
     body: Body,
 ) -> Result<Response, ApiError> {
     let path = parse_path(&p)?;
-    let pre = precondition(&headers);
+    write_file(&state, auth.account.id, &path, &headers, body, None).await
+}
+
+pub(crate) async fn write_file(
+    state: &AppState,
+    owner: AccountId,
+    path: &StorePath,
+    headers: &HeaderMap,
+    body: Body,
+    guard: Option<ShareGuard>,
+) -> Result<Response, ApiError> {
+    let pre = precondition(headers);
     // A note with a live room is written by the host worker; a store write must not clobber it.
-    if state.workers.is_open(auth.account.id, &path) {
+    if state.workers.is_open(owner, path) {
         return Err(ApiError::Conflict("room_open"));
     }
     let max = state.cfg.max_file_bytes;
@@ -267,19 +347,20 @@ async fn write(
     let etag = content_etag(hasher.finalize().into());
     let size_db = i64::try_from(size).map_err(|_| ApiError::PayloadTooLarge)?;
 
-    let account = auth.account.id.as_uuid();
-    let root = account_root(&state, &auth);
+    let account = owner.as_uuid();
+    let root = account_root(state, owner);
     let mut tx = state.db.begin().await?;
     let quota = lock_account(&mut tx, account).await?;
+    check_guard(&mut tx, guard).await?;
     // (checked again now that the account is locked: a room may have opened while the body came in)
-    if state.workers.is_open(auth.account.id, &path) {
+    if state.workers.is_open(owner, path) {
         return Err(ApiError::Conflict("room_open"));
     }
     let existing = fetch_file(&mut tx, account, path.as_str()).await?;
     if !pre.holds(existing.as_ref().map(|r| r.2.as_str())) {
         return Err(ApiError::PreconditionFailed);
     }
-    check_shape(&mut tx, account, &path).await?;
+    check_shape(&mut tx, account, path).await?;
     let (used,): (i64,) =
         sqlx::query_as("SELECT COALESCE(SUM(size), 0)::BIGINT FROM files WHERE account_id = $1")
             .bind(account)
@@ -301,7 +382,7 @@ async fn write(
     .bind(unix_now())
     .execute(&mut *tx)
     .await?;
-    let dest = dest_path(&root, &path).await?;
+    let dest = dest_path(&root, path).await?;
     // A directory left empty on disk by earlier removals must not stand in the way.
     if fs::symlink_metadata(&dest).await.is_ok_and(|m| m.is_dir()) {
         fs::remove_dir_all(&dest).await?;
@@ -323,12 +404,23 @@ async fn remove(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let path = parse_path(&p)?;
-    let pre = precondition(&headers);
-    let account = auth.account.id.as_uuid();
-    let root = account_root(&state, &auth);
+    remove_path(&state, auth.account.id, &path, &headers, None).await
+}
+
+pub(crate) async fn remove_path(
+    state: &AppState,
+    owner: AccountId,
+    path: &StorePath,
+    headers: &HeaderMap,
+    guard: Option<ShareGuard>,
+) -> Result<StatusCode, ApiError> {
+    let pre = precondition(headers);
+    let account = owner.as_uuid();
+    let root = account_root(state, owner);
     let mut tx = state.db.begin().await?;
     lock_account(&mut tx, account).await?;
-    if state.workers.is_open_within(auth.account.id, &path) {
+    check_guard(&mut tx, guard).await?;
+    if state.workers.is_open_within(owner, path) {
         return Err(ApiError::Conflict("room_open"));
     }
     let file = fetch_file(&mut tx, account, path.as_str()).await?;
@@ -349,7 +441,7 @@ async fn remove(
         .bind(like_prefix(&path.prefix()))
         .execute(&mut *tx)
         .await?;
-    if let Some(disk) = existing_path(&root, &path).await? {
+    if let Some(disk) = existing_path(&root, path).await? {
         remove_entry(&disk).await?;
         prune_empty_parents(&root, &disk).await;
     }
@@ -371,18 +463,29 @@ async fn rename(
 ) -> Result<StatusCode, ApiError> {
     let from = parse_path(&req.from)?;
     let to = parse_path(&req.to)?;
+    move_path(&state, auth.account.id, &from, &to, None).await
+}
+
+pub(crate) async fn move_path(
+    state: &AppState,
+    owner: AccountId,
+    from: &StorePath,
+    to: &StorePath,
+    guard: Option<ShareGuard>,
+) -> Result<StatusCode, ApiError> {
     if from == to {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if from.contains(&to) || to.contains(&from) {
+    if from.contains(to) || to.contains(from) {
         return Err(ApiError::BadRequest("move_into_itself"));
     }
-    let account = auth.account.id.as_uuid();
-    let root = account_root(&state, &auth);
+    let account = owner.as_uuid();
+    let root = account_root(state, owner);
     let mut tx = state.db.begin().await?;
     lock_account(&mut tx, account).await?;
-    let open = |p: &StorePath| state.workers.is_open_within(auth.account.id, p);
-    if open(&from) || open(&to) {
+    check_guard(&mut tx, guard).await?;
+    let open = |p: &StorePath| state.workers.is_open_within(owner, p);
+    if open(from) || open(to) {
         return Err(ApiError::Conflict("room_open"));
     }
     let src_file = fetch_file(&mut tx, account, from.as_str()).await?;
@@ -408,13 +511,13 @@ async fn rename(
         .bind(like_prefix(&to.prefix()))
         .execute(&mut *tx)
         .await?;
-    if let Some(target) = existing_path(&root, &to).await? {
+    if let Some(target) = existing_path(&root, to).await? {
         remove_entry(&target).await?;
     }
-    let source = existing_path(&root, &from)
+    let source = existing_path(&root, from)
         .await?
         .ok_or(ApiError::Internal)?;
-    let dest = dest_path(&root, &to).await?;
+    let dest = dest_path(&root, to).await?;
     fs::rename(&source, &dest).await?;
     sqlx::query(
         "UPDATE files SET path = $3::text || substr(path, char_length($2::text) + 1) \

@@ -1,4 +1,4 @@
-# Security model (phase 1a + device-sync rooms)
+# Security model (phase 1a + device-sync rooms + sharing)
 
 ## What the server sees
 
@@ -43,6 +43,40 @@ either mode (the folder layout is part of the sync design).
   `DATA_DIR/store/<account_id>` (a symlink out of it is refused).
 - Tests cover every store endpoint with another account's token and with none, path
   traversal attempts, and quota and conditional-write races.
+
+## Sharing between accounts
+
+- An owner shares a folder of their own store with another account (`read` or `write`); the
+  grantee must accept. Files stay in the owner's directory, are charged to the owner's quota, and
+  keep the owner's ETags.
+- **Transparent-owner rule.** Only a transparent account can share (409 `mode_blind` otherwise):
+  its files are readable by the server anyway, so sharing them adds no new exposure. A blind
+  owner's files are sealed, and a grantee would need a key; sealed shares are a later phase. A
+  grantee of any mode can receive a share, and what they read or write through it is plain: a
+  blind grantee must know that the shared folder is not sealed.
+- **What a grantee can do:** list, read, and (role `write`) create, overwrite, move and delete
+  files **below the place only**, and leave the share. **What they cannot:** see anything outside
+  the place or the owner's other shares, remove or move the place itself, change the role, share
+  it onward, see who else has the share (only the owner lists grantees), or use more than the
+  owner's quota allows. Role `read` gets 403 `share_read_only` on every change.
+- **Paths.** The shared routes parse the relative path as a `StorePath` on its own (so `..`,
+  absolute, backslash, empty segments and control characters are refused), then join it below the
+  place and validate the result again, before the same on-disk containment check as the plain
+  store. The id in the URL selects a share row; the row is looked up with the caller's own account
+  id as grantee, so a guessed id of someone else's share is a 404, the same as an unknown one (no
+  existence leak, and no difference between pending, ended and foreign shares).
+- **Changes re-check the share.** A write, delete or move re-checks, inside the transaction that
+  holds the owner's lock, that the share is still accepted and writable and that neither account is
+  disabled, so ending a share stops a write already on its way.
+- Disabling an account blocks its shares at once (a disabled owner's shares answer 404 for the
+  grantee); deleting an account deletes the shares it owns or received (foreign key cascade).
+- **People search** reveals usernames of enabled accounts (prefix, at least 2 characters, 10 at
+  most, rate limited, never the caller). An admin can turn the prefix search off
+  (`people_search`), leaving exact-name lookup only. Disabled accounts are never listed.
+- The audit log records `share.create`, `share.update`, `share.accept`, `share.remove`,
+  `share.leave` with the share's id only: no place, no names, no content.
+- Shares follow the path: renaming or deleting the place in the owner's store leaves the share
+  naming the old path.
 
 ## Storage
 
@@ -138,4 +172,4 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
 
 ## Not in this phase
 
-TLS (run behind a reverse proxy such as Caddy), sharing between accounts (a room admits only its owner's devices), the blind-mode relay fallback, converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.
+TLS (run behind a reverse proxy such as Caddy), sealed sharing from blind accounts and live rooms on shared notes (a room admits only its owner's devices), the blind-mode relay fallback, converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.

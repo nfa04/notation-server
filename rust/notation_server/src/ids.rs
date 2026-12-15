@@ -260,6 +260,23 @@ impl StorePath {
         self.is_root() || other.0 == self.0 || other.0.starts_with(&self.prefix())
     }
 
+    /// `rel` (a path validated on its own) placed below this directory. `rel` cannot climb out:
+    /// it has no `..` segment and no leading `/`, and the joined result is validated again.
+    pub fn under(&self, rel: &StorePath) -> Result<StorePath, PathError> {
+        if rel.is_root() {
+            return Ok(self.clone());
+        }
+        if self.is_root() {
+            return Ok(rel.clone());
+        }
+        Self::parse_dir(&format!("{}/{}", self.0, rel.0))
+    }
+
+    /// The last segment (empty for the root).
+    pub fn name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or("")
+    }
+
     /// The location on disk below `root` (the account's directory). Only joins validated segments.
     pub fn join_on(&self, root: &Path) -> PathBuf {
         let mut p = root.to_path_buf();

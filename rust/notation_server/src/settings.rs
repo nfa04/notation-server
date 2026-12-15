@@ -42,8 +42,12 @@ pub struct Settings {
     pub registration: Registration,
     /// The quota a new account gets (existing accounts keep theirs).
     pub default_quota_bytes: i64,
+    /// Whether the people search finds accounts by the start of a name (otherwise only an exact
+    /// username matches).
+    pub people_search: bool,
 }
 
+pub const KEY_PEOPLE_SEARCH: &str = "people_search";
 pub const KEY_REGISTRATION: &str = "registration";
 pub const KEY_DEFAULT_QUOTA: &str = "default_quota_bytes";
 
@@ -53,6 +57,7 @@ impl Settings {
         Self {
             registration: Registration::Invite,
             default_quota_bytes: i64::try_from(cfg.default_quota_bytes).unwrap_or(i64::MAX),
+            people_search: true,
         }
     }
 }
@@ -72,6 +77,11 @@ pub async fn load(pool: &PgPool, cfg: &Config) -> Result<Settings, ApiError> {
             KEY_DEFAULT_QUOTA => match value.parse::<i64>() {
                 Ok(n) if n >= 0 => s.default_quota_bytes = n,
                 _ => tracing::warn!("the stored default quota is not valid: ignored"),
+            },
+            KEY_PEOPLE_SEARCH => match value.as_str() {
+                "true" => s.people_search = true,
+                "false" => s.people_search = false,
+                _ => tracing::warn!("the stored people search setting is not valid: ignored"),
             },
             _ => {}
         }
@@ -134,12 +144,14 @@ mod tests {
         let a = Settings {
             registration: Registration::Invite,
             default_quota_bytes: 5,
+            people_search: true,
         };
         let cell = SettingsCell::new(a);
         assert_eq!(cell.get(), a);
         let b = Settings {
             registration: Registration::Closed,
             default_quota_bytes: 9,
+            people_search: false,
         };
         cell.set(b);
         assert_eq!(cell.get(), b);

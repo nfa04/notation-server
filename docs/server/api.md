@@ -1,4 +1,4 @@
-# Notation Server API (phase 1a + device-sync rooms + admin)
+# Notation Server API (phase 1a + device-sync rooms + admin + sharing)
 
 All endpoints are under `/api`. Bodies are JSON unless noted. Binary values (keys, keybags,
 tokens) are URL-safe base64 without padding. Timestamps are unix seconds. Errors have the form
@@ -9,13 +9,15 @@ tokens) are URL-safe base64 without padding. Timestamps are unix seconds. Errors
 
 | Status | `error` | Meaning |
 |---|---|---|
-| 400 | `bad_ttl`, `bad_registration`, `bad_quota`, `bad_limit`, `empty_patch`, `confirm_required`, `confirm_mismatch` (admin API), `bad_path`, `bad_username`, `bad_auth_key`, `bad_keybag`, `keybag_too_large`, `move_into_itself`, `body_read_failed` | the request is wrong |
+| 400 | `bad_ttl`, `bad_registration`, `bad_quota`, `bad_limit`, `empty_patch`, `confirm_required`, `confirm_mismatch` (admin API), `bad_path`, `bad_role`, `self_share`, `short_query`, `bad_username`, `bad_auth_key`, `bad_keybag`, `keybag_too_large`, `move_into_itself`, `body_read_failed` | the request is wrong |
 | 401 | `unauthorized`, `invalid_credentials` | no token, a bad or revoked token, a disabled account; a wrong key or unknown user (the two look the same) |
 | 403 | `invalid_invite` | invite unknown, used, expired or made for another name (not told apart) |
 | 403 | `registration_closed` | an admin closed registration (`/admin/settings`) |
+| 403 | `share_read_only` | a change through a `read` share |
 | 403 | `forbidden` | an `/api/admin` route with the token of an ordinary account |
 | 404 | `not_found` | |
-| 409 | `mode_fixed`, `self_protected`, `last_admin` (admin API), `username_taken`, `path_is_file`, `path_is_directory` | |
+| 404 | `no_such_person` | `POST /shares`: the username is unknown or disabled |
+| 409 | `mode_fixed`, `self_protected`, `last_admin` (admin API), `mode_blind` (sharing from a blind account), `room_open`, `username_taken`, `path_is_file`, `path_is_directory` | |
 | 412 | `precondition_failed` | `If-Match` / `If-None-Match` / `base_version` did not hold |
 | 413 | `file_too_large` | over `MAX_FILE_BYTES` |
 | 429 | `rate_limited` | `Retry-After` says how many seconds; also a full room or too many open sockets (WebSocket routes) |
@@ -121,6 +123,72 @@ entry with an `If-Match` is 412 too.
 `{"from": "a/x", "to": "b/y"}`: moves a file or a directory (`CloudFolder.move`) without
 reading it; the directories on the way are made, what is at `to` is replaced, nothing happens
 when `from` is gone (204). A path inside the other is 400 `move_into_itself`.
+
+## Sharing between accounts
+
+An owner shares a folder of their own store (`place`, a path inside it such as
+`Notation Shares/Physics (Notation 3fa9c1)`) with another account as `read` or `write`. The grantee
+must accept before the share can be used. The files stay in the owner's store and count against the
+**owner's** quota. In this phase the owner must be a **transparent** account (a blind owner's files
+are sealed; sealed shares come later): `POST /api/shares` from a blind account is 409 `mode_blind`.
+Recipients may be of either mode.
+
+A share is a JSON object
+```json
+{"id": "uuid", "place": "Notation Shares/Physics (Notation 3fa9c1)", "owner": "alice",
+ "grantee": {"id": "uuid", "username": "bob"}, "role": "write", "accepted": false,
+ "created_at": 1760000000}
+```
+
+### `GET /api/people?q=<text>`
+`{"people": [{"id", "username"}]}`: enabled accounts whose username starts with `q` (case
+insensitive), at most 10, never the caller, ordered by name. `q` is at least 2 characters (400
+`short_query`). Rate limited per address and per account. When the admin turns `people_search` off,
+only an exact username matches.
+
+### `POST /api/shares`
+`{"place", "username", "role"}` gives the share (200). It creates the share, or, when the owner
+already shares this place with this person, changes its role (the id and the acceptance stay).
+`place` is validated like a store path, a trailing `/` is dropped, and it may not be the whole
+store (400 `bad_path`); `role` is `read` or `write` (400 `bad_role`). 400 `self_share`; 404
+`no_such_person` (unknown or disabled); 409 `mode_blind`.
+
+### `GET /api/shares?place=<place>`
+`{"shares": [share]}` the caller owns, for one place or (without `place`) all of them.
+
+### `GET /api/shares/incoming`
+`{"shares": [share + "name"]}` where the caller is the grantee, pending and accepted; `name` is the
+last segment of `place`. Shares of a disabled owner are not listed.
+
+### `PATCH /api/shares/{id}`
+`{"role"}` gives the share. Owner only (anyone else: 404). A change takes effect at once.
+
+### `DELETE /api/shares/{id}`
+204. The owner unshares, the grantee leaves; anyone else gets 404. `DELETE /api/shares?place=<place>`
+(204) removes every share of that place the caller owns.
+
+### `POST /api/shares/{id}/accept`
+Gives the share. Grantee only, idempotent (anyone else: 404).
+
+### The shared store: `/api/store/shared/{id}/...`
+For an **accepted** share, as the grantee: `GET list?dir=`, `GET stamps?dir=`, `GET/PUT/DELETE
+file/{path}` and `POST move` with exactly the semantics of the plain store routes above
+(`If-Match`, `If-None-Match`, `ETag`, `MAX_FILE_BYTES`, 409 `room_open` while a note has an open
+live room, 409 `path_is_file`/`path_is_directory`), but **every path is relative to the place** and
+cannot leave it (`..`, absolute paths, backslashes and empty segments are 400 `bad_path`, also when
+percent-encoded). `list` answers `dir` relative to the place. The place itself cannot be removed or
+moved through the share. Writes are stored in the owner's store (the owner's normal routes see the
+same files with the same ETags) and are charged to the owner's quota (507 `quota_exceeded` when the
+owner is full, whatever the grantee's own quota).
+
+- Role `read`: only `list`, `stamps` and `GET file`; everything else is 403 `share_read_only`.
+- A pending, unknown, malformed, someone else's, ended or left share, or one whose owner or grantee
+  is disabled, is 404 `not_found` (the owner is not "someone else's": the owner uses the plain
+  store).
+- Shares are bound to the **path**: if the owner renames, moves or deletes the place in their own
+  store, the share keeps naming the old path (it then lists nothing, or the grantee's writes
+  recreate the folder). The app is expected to unshare or re-share when it moves a shared folder.
+- Deleting an account removes the shares it owns and the ones it received.
 
 ## Device-sync and live rooms (WebSocket)
 
@@ -333,7 +401,7 @@ used.
 
 `GET /api/admin/stats`
 ```json
-{"version": "0.0.1", "edit_format_version": 1, "uptime_secs": 3600, "users": 12,
+{"version": "0.0.1", "edit_format_version": 1, "uptime_secs": 3600, "users": 12, "shares": 4,
  "total_bytes": 123456, "live_rooms": 1, "sync_rooms": 3, "transparent_rooms": 0,
  "worker": {"state": "ready", "usable": true, "benched": false, "version": "0.1.0",
             "edit_format_version": 1, "reason": null}}
@@ -349,13 +417,15 @@ crash streak; `version` and `edit_format_version` are what the worker said in it
 `GET /api/admin/settings` and `PUT /api/admin/settings` (the keys named in the body are changed,
 the others stay; the answer is all of them):
 ```json
-{"registration": "invite", "default_quota_bytes": 5368709120}
+{"registration": "invite", "default_quota_bytes": 5368709120, "people_search": true}
 ```
 - `registration`: `invite` (a valid invite is needed) or `closed` (nobody can register, even with a
   valid invite; the invite is not used up and works again once registration is `invite`). Logins,
   and accounts made on the command line with `admin create --auth-key-stdin`, are not affected.
   `/api/info` reports it. 400 `bad_registration` for anything else.
 - `default_quota_bytes`: the quota of accounts made from now on; existing accounts keep theirs.
+- `people_search` (boolean, default true): whether `GET /api/people` finds accounts by the start of
+  a name. When false only an exact username matches (people must be told the name).
 
 Until an admin sets them, the values come from the environment (`DEFAULT_QUOTA_BYTES`, `invite`).
 They are stored in the `settings` table and read at start.
@@ -368,7 +438,7 @@ newest first. `actor` is the admin's account id (null for the command line); `ta
 what was changed (a setting's name for settings). The usernames are looked up while the accounts
 exist and are null after. Actions: `user.set_quota`, `user.disable`, `user.enable`,
 `user.make_admin`, `user.remove_admin`, `user.delete`, `device.revoke`, `invite.create`,
-`invite.delete`, `settings.update`. A request that changes nothing or is refused writes nothing.
+`invite.delete`, `settings.update`, and (written by the accounts themselves, target is the share's id, no place and no name) `share.create`, `share.update` (role changed), `share.accept`, `share.remove` (the owner unshared), `share.leave` (the grantee left). A request that changes nothing or is refused writes nothing.
 No address and no values (not the quota, not the invite) are recorded. The log is kept until you
 trim the table yourself.
 

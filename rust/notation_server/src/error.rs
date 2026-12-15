@@ -17,6 +17,9 @@ pub enum ApiError {
     Forbidden(&'static str),
     #[error("not found")]
     NotFound,
+    /// A 404 with a code of its own (`no_such_person`).
+    #[error("not found: {0}")]
+    NotFoundWith(&'static str),
     #[error("conflict: {0}")]
     Conflict(&'static str),
     #[error("precondition failed")]
@@ -44,6 +47,7 @@ impl ApiError {
             Self::InvalidCredentials => (StatusCode::UNAUTHORIZED, "invalid_credentials"),
             Self::Forbidden(code) => (StatusCode::FORBIDDEN, code),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            Self::NotFoundWith(code) => (StatusCode::NOT_FOUND, code),
             Self::Conflict(code) => (StatusCode::CONFLICT, code),
             Self::PreconditionFailed => (StatusCode::PRECONDITION_FAILED, "precondition_failed"),
             Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"),

@@ -150,6 +150,7 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::rooms::routes())
         .nest("/admin", routes::admin::routes())
         .nest("/store", routes::store::routes())
+        .merge(routes::shares::routes())
         .fallback(api_not_found);
     let app = Router::new().nest("/api", api);
     // The web app answers everything that is not `/api` (never shadowing it).

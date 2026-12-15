@@ -234,7 +234,9 @@ async fn stats(
 ) -> Result<Json<Value>, ApiError> {
     let (users, total_bytes) = admin::totals(&state.db).await?;
     let w = state.workers.status();
+    let shares = admin::share_count(&state.db).await?;
     Ok(Json(json!({
+        "shares": shares,
         "version": env!("CARGO_PKG_VERSION"),
         "edit_format_version": EDIT_FORMAT_VERSION,
         "uptime_secs": state.started.elapsed().as_secs(),
@@ -258,6 +260,7 @@ fn settings_json(s: crate::settings::Settings) -> Value {
     json!({
         "registration": s.registration.as_str(),
         "default_quota_bytes": s.default_quota_bytes,
+        "people_search": s.people_search,
     })
 }
 
@@ -269,6 +272,7 @@ async fn get_settings(State(state): State<AppState>, _admin: AdminAuthorized) ->
 struct PutSettings {
     registration: Option<String>,
     default_quota_bytes: Option<i64>,
+    people_search: Option<bool>,
 }
 
 /// Changes the settings that are named (the others stay); answers all of them.
@@ -281,12 +285,13 @@ async fn put_settings(
         Some(r) => Some(Registration::parse(r).ok_or(ApiError::BadRequest("bad_registration"))?),
         None => None,
     };
-    if registration.is_none() && req.default_quota_bytes.is_none() {
+    if registration.is_none() && req.default_quota_bytes.is_none() && req.people_search.is_none() {
         return Err(ApiError::BadRequest("empty_patch"));
     }
     let patch = SettingsPatch {
         registration,
         default_quota_bytes: req.default_quota_bytes,
+        people_search: req.people_search,
     };
     let now =
         admin::update_settings(&state.db, state.settings.get(), Some(me.account.id), patch).await?;

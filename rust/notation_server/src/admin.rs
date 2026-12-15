@@ -476,6 +476,7 @@ pub async fn delete_invite(
 pub struct SettingsPatch {
     pub registration: Option<Registration>,
     pub default_quota_bytes: Option<i64>,
+    pub people_search: Option<bool>,
 }
 
 /// Stores the changes (and an audit line for each) and answers the settings as they are now. The
@@ -513,8 +514,32 @@ pub async fn update_settings(
         .await?;
         now.default_quota_bytes = q;
     }
+    if let Some(b) = patch.people_search {
+        settings::store(
+            &mut tx,
+            settings::KEY_PEOPLE_SEARCH,
+            if b { "true" } else { "false" },
+        )
+        .await?;
+        audit(
+            &mut tx,
+            actor,
+            "settings.update",
+            Some(settings::KEY_PEOPLE_SEARCH),
+        )
+        .await?;
+        now.people_search = b;
+    }
     tx.commit().await?;
     Ok(now)
+}
+
+/// How many shares exist (for the stats).
+pub async fn share_count(db: &PgPool) -> Result<i64, ApiError> {
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM shares")
+        .fetch_one(db)
+        .await?;
+    Ok(n)
 }
 
 /// Accounts and bytes stored.
