@@ -85,7 +85,11 @@ async fn setup(with_worker: bool) -> Option<App> {
         let (p, c) = (pool_c.clone(), Arc::clone(&cfg_c));
         Box::pin(async move { record_saved(&p, &c, &ev).await })
     });
-    let workers = Workers::new(fast_worker(), with_worker.then_some(&fake).map(Fake::launcher), saved);
+    let workers = Workers::new(
+        fast_worker(),
+        with_worker.then_some(&fake).map(Fake::launcher),
+        saved,
+    );
     let limits = Limits {
         auth_timeout: Duration::from_secs(2),
         ping_every: Duration::from_secs(60),
@@ -167,7 +171,10 @@ async fn http(app: &App, method: &str, uri: &str, token: Option<&str>, body: &[u
         .await
         .expect("body")
         .to_vec();
-    Reply { status, body: bytes }
+    Reply {
+        status,
+        body: bytes,
+    }
 }
 
 async fn ws(app: &App, path: &str, token: &str) -> Result<Client, u16> {
@@ -244,7 +251,9 @@ async fn blind_room_refuses_unauthenticated_and_non_ws_requests() {
 
 #[tokio::test]
 async fn two_peers_exchange_sequenced_ops_with_acks() {
-    let Some(app) = setup(false).await else { return };
+    let Some(app) = setup(false).await else {
+        return;
+    };
     let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
     let tok_b = another_device(&app, id).await;
     let path = "/api/blind-room/blind/n1";
@@ -277,7 +286,9 @@ async fn two_peers_exchange_sequenced_ops_with_acks() {
 
 #[tokio::test]
 async fn snapshot_prunes_op_log_and_late_joiner_gets_snapshot_plus_tail() {
-    let Some(app) = setup(false).await else { return };
+    let Some(app) = setup(false).await else {
+        return;
+    };
     let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
     let tok_b = another_device(&app, id).await;
     let path = "/api/blind-room/blind/n2";
@@ -319,7 +330,9 @@ async fn snapshot_prunes_op_log_and_late_joiner_gets_snapshot_plus_tail() {
 
 #[tokio::test]
 async fn resume_catches_up_incrementally_or_via_snapshot_after_prune() {
-    let Some(app) = setup(false).await else { return };
+    let Some(app) = setup(false).await else {
+        return;
+    };
     let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
     let tok_b = another_device(&app, id).await;
     let path = "/api/blind-room/blind/n3";
@@ -368,7 +381,9 @@ async fn resume_catches_up_incrementally_or_via_snapshot_after_prune() {
 
 #[tokio::test]
 async fn watermark_advances_on_all_seen_or_lagging_peer_disconnect() {
-    let Some(app) = setup(false).await else { return };
+    let Some(app) = setup(false).await else {
+        return;
+    };
     let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
     let tok_b = another_device(&app, id).await;
     let path = "/api/blind-room/blind/n4";
@@ -411,7 +426,9 @@ async fn watermark_advances_on_all_seen_or_lagging_peer_disconnect() {
 
 #[tokio::test]
 async fn ephemeral_frames_are_relayed_and_not_persisted() {
-    let Some(app) = setup(false).await else { return };
+    let Some(app) = setup(false).await else {
+        return;
+    };
     let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
     let tok_b = another_device(&app, id).await;
     let path = "/api/blind-room/blind/n5";
@@ -435,15 +452,19 @@ async fn ephemeral_frames_are_relayed_and_not_persisted() {
 
 #[tokio::test]
 async fn blind_rooms_are_isolated_per_account() {
-    let Some(app) = setup(false).await else { return };
+    let Some(app) = setup(false).await else {
+        return;
+    };
     let (_, tok_a) = account(&app, "alice", Mode::Blind, false).await;
     let (_, tok_b) = account(&app, "bobby", Mode::Blind, false).await;
 
-    let (mut a, _, _) = join_blind(&app, "/api/blind-room/blind/shared-name", &tok_a, "p1", 0).await;
+    let (mut a, _, _) =
+        join_blind(&app, "/api/blind-room/blind/shared-name", &tok_a, "p1", 0).await;
     send_f(&mut a, json!({"t": "op", "client_seq": 1}), b"alice-secret").await;
     let _ = recv_f(&mut a).await; // ack
 
-    let (_b, catch_b, w_b) = join_blind(&app, "/api/blind-room/blind/shared-name", &tok_b, "p2", 0).await;
+    let (_b, catch_b, w_b) =
+        join_blind(&app, "/api/blind-room/blind/shared-name", &tok_b, "p2", 0).await;
     assert!(catch_b.is_empty());
     assert_eq!(w_b["seq"], 0);
     assert_eq!(w_b["peers"], json!(["p2"]));
@@ -458,13 +479,30 @@ async fn transparent_fallback_routes_to_blind_room_and_notifies_admin() {
     let (_, boss) = account(&app, "boss", Mode::Transparent, true).await;
     let (_, tok_a) = account(&app, "alice", Mode::Transparent, false).await;
 
-    let put = http(&app, "PUT", "/api/store/file/notes/a.uninote", Some(&tok_a), b"note").await;
+    let put = http(
+        &app,
+        "PUT",
+        "/api/store/file/notes/a.uninote",
+        Some(&tok_a),
+        b"note",
+    )
+    .await;
     assert_eq!(put.status, StatusCode::OK);
 
     // Trigger worker launch so version mismatch is detected.
-    assert_eq!(ws(&app, "/api/room/notes/a.uninote", &tok_a).await.err(), Some(503));
+    assert_eq!(
+        ws(&app, "/api/room/notes/a.uninote", &tok_a).await.err(),
+        Some(503)
+    );
 
-    let inv = http(&app, "GET", "/api/room-invite?path=notes/a.uninote&edit_format=1", Some(&tok_a), b"").await;
+    let inv = http(
+        &app,
+        "GET",
+        "/api/room-invite?path=notes/a.uninote&edit_format=1",
+        Some(&tok_a),
+        b"",
+    )
+    .await;
     assert_eq!(inv.status, StatusCode::OK);
     let j = inv.json();
     assert_eq!(j["mode"], "blind");

@@ -73,12 +73,18 @@ impl AppState {
     }
 
     pub fn record_fallback(&self, reason: &'static str) {
-        let mut guard = self.blind_fallback.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .blind_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *guard = Some(reason);
     }
 
     pub fn fallback_reason(&self) -> Option<&'static str> {
-        *self.blind_fallback.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .blind_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn with_server_secret(mut self, secret: ServerSecret) -> Self {

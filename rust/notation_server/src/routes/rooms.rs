@@ -253,7 +253,9 @@ async fn blind_room(
     };
     let blind_rooms = Arc::clone(&state.blind_rooms);
     let account = who.account.id;
-    Ok(ws.on_upgrade(move |socket| run_blind_peer(socket, blind_rooms, account, path, permit, limits)))
+    Ok(ws.on_upgrade(move |socket| {
+        run_blind_peer(socket, blind_rooms, account, path, permit, limits)
+    }))
 }
 
 /// A note id or any other id the worker takes: `[A-Za-z0-9._:-]{1,128}`.
@@ -316,7 +318,10 @@ async fn invite(
         "worker_unavailable"
     };
     state.record_fallback(reason);
-    tracing::warn!(reason = reason, "transparent room falling back to blind mode");
+    tracing::warn!(
+        reason = reason,
+        "transparent room falling back to blind mode"
+    );
     Ok(Json(json!({
         "mode": "blind",
         "fallback": true,

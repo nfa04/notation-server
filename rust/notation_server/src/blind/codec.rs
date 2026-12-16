@@ -76,7 +76,10 @@ pub fn valid_peer_id(s: &str) -> bool {
 }
 
 /// Encodes a JSON header and optional opaque payload into a binary WebSocket frame.
-pub fn encode_frame<T: Serialize>(header: &T, payload: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
+pub fn encode_frame<T: Serialize>(
+    header: &T,
+    payload: &[u8],
+) -> Result<Vec<u8>, serde_json::Error> {
     let hdr = serde_json::to_vec(header)?;
     let len = u32::try_from(hdr.len()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(4 + hdr.len() + payload.len());
@@ -246,10 +249,7 @@ mod tests {
     fn rejects_malformed_frames() {
         assert_eq!(decode_client(&[]), Err(CodecError::TooShort));
         assert_eq!(decode_client(&[0, 0, 1]), Err(CodecError::TooShort));
-        assert_eq!(
-            decode_client(&[0, 0, 0, 0]),
-            Err(CodecError::BadHeaderLen)
-        );
+        assert_eq!(decode_client(&[0, 0, 0, 0]), Err(CodecError::BadHeaderLen));
         let over = (MAX_HEADER_BYTES as u32 + 1).to_be_bytes();
         assert_eq!(
             decode_client(&[over[0], over[1], over[2], over[3], b'{', b'}']),

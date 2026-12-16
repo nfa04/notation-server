@@ -130,9 +130,7 @@ impl BlindPeerSession {
     }
 
     pub async fn send_seen(&self, seq: u64) {
-        self.rooms
-            .handle_seen(&self.room, self.conn_id, seq)
-            .await;
+        self.rooms.handle_seen(&self.room, self.conn_id, seq).await;
     }
 
     pub async fn send_snapshot(&self, seq: u64, payload: Vec<u8>) {
@@ -225,24 +223,19 @@ impl BlindRooms {
         loop {
             let room = {
                 let mut map = self.lock_map();
-                Arc::clone(
-                    map.entry((account, path_str.clone()))
-                        .or_insert_with(|| {
-                            Arc::new(BlindRoom {
-                                account,
-                                path: path_str.clone(),
-                                inner: AsyncMutex::new(RoomInner::new()),
-                            })
-                        }),
-                )
+                Arc::clone(map.entry((account, path_str.clone())).or_insert_with(|| {
+                    Arc::new(BlindRoom {
+                        account,
+                        path: path_str.clone(),
+                        inner: AsyncMutex::new(RoomInner::new()),
+                    })
+                }))
             };
             let mut inner = room.inner.lock().await;
             if !inner.active {
                 continue;
             }
-            return self
-                .join_locked(&room, &mut inner, peer_id, last_seq)
-                .await;
+            return self.join_locked(&room, &mut inner, peer_id, last_seq).await;
         }
     }
 
@@ -321,10 +314,9 @@ impl BlindRooms {
             let snap_path = self.snapshot_path(room.account, room_id);
             match fs::read(&snap_path).await {
                 Ok(bytes) => {
-                    if let Ok(frame) = encode_frame(
-                        &json!({"t": "snapshot", "seq": inner.snapshot_seq}),
-                        &bytes,
-                    ) {
+                    if let Ok(frame) =
+                        encode_frame(&json!({"t": "snapshot", "seq": inner.snapshot_seq}), &bytes)
+                    {
                         initial_frames.push(frame);
                     }
                     inner.snapshot_seq
@@ -532,13 +524,7 @@ impl BlindRooms {
         }
     }
 
-    async fn handle_snapshot(
-        &self,
-        room: &BlindRoom,
-        conn_id: u64,
-        seq: u64,
-        payload: Vec<u8>,
-    ) {
+    async fn handle_snapshot(&self, room: &BlindRoom, conn_id: u64, seq: u64, payload: Vec<u8>) {
         let mut inner = room.inner.lock().await;
         if !inner.peers.iter().any(|p| p.conn_id == conn_id) {
             return;
@@ -562,10 +548,9 @@ impl BlindRooms {
             return;
         }
         if seq <= inner.snapshot_seq {
-            if let Ok(ok) = encode_frame(
-                &json!({"t": "snapshot_ok", "seq": inner.snapshot_seq}),
-                &[],
-            ) {
+            if let Ok(ok) =
+                encode_frame(&json!({"t": "snapshot_ok", "seq": inner.snapshot_seq}), &[])
+            {
                 inner.deliver_to(conn_id, &ok);
             }
             return;
