@@ -429,9 +429,11 @@ pub async fn delete_account(
     };
     if let Some(data_dir) = store_dir.parent() {
         let blind_dir = data_dir.join("blind_rooms").join(&account_str);
-        if let Err(e) = tokio::fs::remove_dir_all(&blind_dir).await {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::error!(kind = ?e.kind(), "could not remove the blind room snapshots of a deleted account");
+        match tokio::fs::remove_dir_all(&blind_dir).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::error!(kind = ?e.kind(), "could not remove blind room snapshots");
             }
         }
     }

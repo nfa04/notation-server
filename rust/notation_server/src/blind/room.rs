@@ -70,10 +70,11 @@ impl RoomInner {
     }
 
     fn deliver_to(&self, target_conn: u64, frame: &[u8]) {
-        if let Some(p) = self.peers.iter().find(|p| p.conn_id == target_conn) {
-            if let Err(mpsc::error::TrySendError::Full(_)) = p.tx.try_send(frame.to_vec()) {
-                p.kick.cancel();
-            }
+        let Some(p) = self.peers.iter().find(|p| p.conn_id == target_conn) else {
+            return;
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) = p.tx.try_send(frame.to_vec()) {
+            p.kick.cancel();
         }
     }
 
