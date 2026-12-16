@@ -1451,9 +1451,15 @@ async fn share_keys_and_sealed_shares_work_end_to_end() {
 
     // Missing share key returns 404.
     assert_eq!(
-        api(&app, "GET", "/api/account/share-key", Some(&bob), Value::Null)
-            .await
-            .status,
+        api(
+            &app,
+            "GET",
+            "/api/account/share-key",
+            Some(&bob),
+            Value::Null
+        )
+        .await
+        .status,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
@@ -1496,9 +1502,15 @@ async fn share_keys_and_sealed_shares_work_end_to_end() {
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        api(&app, "GET", "/api/account/share-key", Some(&bob), Value::Null)
-            .await
-            .json()["share_public_key"],
+        api(
+            &app,
+            "GET",
+            "/api/account/share-key",
+            Some(&bob),
+            Value::Null
+        )
+        .await
+        .json()["share_public_key"],
         pk
     );
     let people = api(&app, "GET", "/api/people?q=bo", Some(&blind), Value::Null)
@@ -1554,23 +1566,23 @@ async fn share_keys_and_sealed_shares_work_end_to_end() {
     assert_eq!(cj["wrapped_key"], wk);
     let share_id = cj["id"].as_str().expect("id").to_owned();
 
-    let inc = api(
-        &app,
-        "GET",
-        "/api/shares/incoming",
-        Some(&bob),
-        Value::Null,
-    )
-    .await
-    .json();
+    let inc = api(&app, "GET", "/api/shares/incoming", Some(&bob), Value::Null)
+        .await
+        .json();
     assert_eq!(inc["shares"][0]["sealed"], true);
     assert_eq!(inc["shares"][0]["wrapped_key"], wk);
 
     accept(&app, &bob, &share_id).await;
     assert_eq!(
-        http(&app, "PUT", &s(&share_id, "file/blob.bin"), Some(&bob), b"cipher")
-            .await
-            .status,
+        http(
+            &app,
+            "PUT",
+            &s(&share_id, "file/blob.bin"),
+            Some(&bob),
+            b"cipher"
+        )
+        .await
+        .status,
         StatusCode::OK
     );
     let got = http(&app, "GET", &s(&share_id, "file/blob.bin"), Some(&bob), b"").await;
@@ -1584,7 +1596,13 @@ async fn shared_live_rooms_enforce_acl_and_relay_edits() {
         return;
     };
     let t = trio(&app).await;
-    put_file(&app, &t.alice.1, &format!("{PLACE_URI}/note.uninote"), b"v1").await;
+    put_file(
+        &app,
+        &t.alice.1,
+        &format!("{PLACE_URI}/note.uninote"),
+        b"v1",
+    )
+    .await;
 
     let read_id = share(&app, &t.alice.1, PLACE, "bobby", "read").await;
     accept(&app, &t.bob.1, &read_id).await;
@@ -1616,9 +1634,13 @@ async fn shared_live_rooms_enforce_acl_and_relay_edits() {
     assert_eq!(read_inv.status, StatusCode::FORBIDDEN);
     assert_eq!(read_inv.json()["error"], "share_read_only");
     assert_eq!(
-        ws(&app, &format!("/api/shared-room/{read_id}/note.uninote"), &t.bob.1)
-            .await
-            .err(),
+        ws(
+            &app,
+            &format!("/api/shared-room/{read_id}/note.uninote"),
+            &t.bob.1
+        )
+        .await
+        .err(),
         Some(403)
     );
     assert_eq!(
@@ -1668,7 +1690,10 @@ async fn shared_live_rooms_enforce_acl_and_relay_edits() {
     let cj = carol_inv.json();
     assert_eq!(cj["mode"], "transparent");
     assert_eq!(cj["secret"], owner_inv["secret"]);
-    assert_eq!(cj["room_path"], format!("/api/shared-room/{write_id}/note.uninote"));
+    assert_eq!(
+        cj["room_path"],
+        format!("/api/shared-room/{write_id}/note.uninote")
+    );
 
     // Carol can open the shared transparent room.
     let c_ws = ws(

@@ -33,10 +33,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/keybag", get(get_keybag).put(put_keybag))
-        .route(
-            "/account/share-key",
-            get(get_share_key).put(put_share_key),
-        )
+        .route("/account/share-key", get(get_share_key).put(put_share_key))
         .route("/devices", get(list_devices))
         .route("/devices/{id}", delete(revoke_device))
 }
@@ -344,9 +341,7 @@ async fn get_share_key(
             .bind(auth.account.id.as_uuid())
             .fetch_optional(&state.db)
             .await?;
-    let bytes = row
-        .and_then(|(b,)| b)
-        .ok_or(ApiError::NotFound)?;
+    let bytes = row.and_then(|(b,)| b).ok_or(ApiError::NotFound)?;
     Ok(Json(ShareKeyBody {
         share_public_key: URL_SAFE_NO_PAD.encode(bytes),
     }))

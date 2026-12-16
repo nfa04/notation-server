@@ -244,9 +244,8 @@ fn join_blind_room(
         _ => ws,
     };
     let blind_rooms = Arc::clone(&state.blind_rooms);
-    Ok(ws.on_upgrade(move |socket| {
-        run_blind_peer(socket, blind_rooms, owner, path, permit, limits)
-    }))
+    Ok(ws
+        .on_upgrade(move |socket| run_blind_peer(socket, blind_rooms, owner, path, permit, limits)))
 }
 
 /// `GET /api/room/{path}` (WebSocket): the live room of the note at `path` in the caller's own
