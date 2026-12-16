@@ -160,9 +160,10 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
   token of the account is required). Anyone who holds `server_secret` can join every transparent
   room; rotating it (delete the file, restart) changes every invite and ends nothing else.
   Secrets, tokens, frames, note paths and room names are never logged.
-- **Version check.** The worker's `hello` must carry the server's `edit_format_version`; a worker
-  that differs is refused (it is never used again until the server restarts) and the endpoint
-  answers 503 `host_unavailable`. A blind-mode relay fallback comes in phase 3.
+- **Version check & fallback.** The worker's `hello` must carry the server's `edit_format_version`; a worker
+  that differs is refused (it is never used again until the server restarts) and `/api/room/...`
+  answers 503 `host_unavailable`. `GET /api/room-invite` falls back to blind mode (`/api/blind-room/...`)
+  and surfaces `blind_fallback` in `/api/admin/stats` so the admin is notified.
 - **Crashes.** A dead worker closes every peer with 1013; it restarts with a growing delay and is
   benched for 5 minutes after 5 crashes in a row. A room whose write cannot be accounted (over
   the quota) is ended.
@@ -170,6 +171,15 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
   directory around it) answer 409 `room_open`, so a store write cannot silently be overwritten by
   the room's next save.
 
+## Blind rooms (`/api/blind-room/{path}`)
+
+- **Zero content visibility.** The server sees only JSON headers (`t`, `seq`, `peer_id`, `client_seq`)
+  and opaque sealed byte payloads. Op-log rows (`blind_room_ops`) and snapshots
+  (`DATA_DIR/blind_rooms/<account_id>/<room_id>.snap`) hold only client-sealed ciphertext.
+- **Account isolation.** Rooms are keyed by `(account_id, path)` from the verified device token.
+  Deleting an account deletes its `blind_rooms`/`blind_room_ops` rows via foreign key cascade and
+  removes `DATA_DIR/blind_rooms/<account_id>`.
+
 ## Not in this phase
 
-TLS (run behind a reverse proxy such as Caddy), sealed sharing from blind accounts and live rooms on shared notes (a room admits only its owner's devices), the blind-mode relay fallback, converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.
+TLS (run behind a reverse proxy such as Caddy), sealed sharing from blind accounts and live rooms on shared notes (a room admits only its owner's devices), converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.

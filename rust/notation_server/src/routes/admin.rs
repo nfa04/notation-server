@@ -245,6 +245,8 @@ async fn stats(
         "live_rooms": state.rooms.live.room_count(),
         "sync_rooms": state.rooms.sync.room_count(),
         "transparent_rooms": state.workers.room_count(),
+        "blind_rooms": state.blind_rooms.room_count(),
+        "blind_fallback": state.fallback_reason(),
         "worker": {
             "state": w.state,
             "usable": w.usable,

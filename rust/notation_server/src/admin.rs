@@ -417,7 +417,8 @@ pub async fn delete_account(
     )
     .await?;
     tx.commit().await?;
-    let dir = store_dir.join(AccountId::from_uuid(target).to_string());
+    let account_str = AccountId::from_uuid(target).to_string();
+    let dir = store_dir.join(&account_str);
     let files_removed = match tokio::fs::remove_dir_all(&dir).await {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -426,6 +427,14 @@ pub async fn delete_account(
             false
         }
     };
+    if let Some(data_dir) = store_dir.parent() {
+        let blind_dir = data_dir.join("blind_rooms").join(&account_str);
+        if let Err(e) = tokio::fs::remove_dir_all(&blind_dir).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!(kind = ?e.kind(), "could not remove the blind room snapshots of a deleted account");
+            }
+        }
+    }
     Ok(Deleted { files_removed })
 }
 

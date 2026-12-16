@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::Router;
@@ -11,6 +11,7 @@ use axum::http::request::Parts;
 use axum::routing::get;
 use sqlx::PgPool;
 
+use crate::blind::BlindRooms;
 use crate::config::Config;
 use crate::ratelimit::RateLimiter;
 use crate::rooms::{Limits, Rooms};
@@ -28,8 +29,11 @@ pub struct AppState {
     pub ip_limiter: Arc<RateLimiter>,
     pub account_limiter: Arc<RateLimiter>,
     pub rooms: Arc<Rooms>,
+    pub blind_rooms: Arc<BlindRooms>,
     /// The host worker and the transparent rooms it hosts.
     pub workers: Arc<Workers>,
+    /// Set when a transparent room fell back to blind mode (e.g. worker version mismatch).
+    pub blind_fallback: Arc<Mutex<Option<&'static str>>>,
     /// The secret the live-room secrets are derived from; None until `serve` (or a test) sets it,
     /// and then transparent rooms answer 503.
     pub server_secret: Option<Arc<ServerSecret>>,
@@ -46,10 +50,19 @@ impl AppState {
             ..Limits::default()
         };
         let workers = default_workers(&db, &cfg);
+        let blind_rooms = BlindRooms::new(
+            db.clone(),
+            cfg.blind_rooms_dir(),
+            cfg.tmp_dir(),
+            cfg.max_file_bytes,
+            limits.clone(),
+        );
         Self {
             db,
             rooms: Rooms::new(limits),
+            blind_rooms,
             workers,
+            blind_fallback: Arc::new(Mutex::new(None)),
             server_secret: None,
             settings: Arc::new(SettingsCell::new(Settings::defaults(&cfg))),
             started: Instant::now(),
@@ -57,6 +70,15 @@ impl AppState {
             account_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_account_per_min)),
             cfg: Arc::new(cfg),
         }
+    }
+
+    pub fn record_fallback(&self, reason: &'static str) {
+        let mut guard = self.blind_fallback.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(reason);
+    }
+
+    pub fn fallback_reason(&self) -> Option<&'static str> {
+        *self.blind_fallback.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn with_server_secret(mut self, secret: ServerSecret) -> Self {
@@ -84,6 +106,13 @@ impl AppState {
 
     /// The same state with other room limits (tests shorten the times).
     pub fn with_room_limits(mut self, limits: Limits) -> Self {
+        self.blind_rooms = BlindRooms::new(
+            self.db.clone(),
+            self.cfg.blind_rooms_dir(),
+            self.cfg.tmp_dir(),
+            self.cfg.max_file_bytes,
+            limits.clone(),
+        );
         self.rooms = Rooms::new(limits);
         self
     }

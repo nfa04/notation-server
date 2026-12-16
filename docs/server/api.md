@@ -32,7 +32,7 @@ revoked.
 ### `GET /api/info`
 ```json
 {"name": "notation-server", "version": "0.0.1", "edit_format_version": 1,
- "features": ["accounts", "invites", "devices", "keybag", "store", "sync_rooms", "live_rooms"],
+ "features": ["accounts", "invites", "devices", "keybag", "store", "sync_rooms", "live_rooms", "blind_rooms"],
  "registration": "invite", "max_file_bytes": 67108864}
 ```
 
@@ -300,14 +300,16 @@ from the last file the worker wrote. Within the delay the endpoint answers 503; 
 a row the worker is benched for 5 minutes (`/api/info` stops listing `transparent_rooms`).
 Sessions do not resume across a restart (the worker holds the live state).
 
-### `GET /api/room-invite?path=<path>`
+### `GET /api/room-invite?path=<path>&edit_format=<u32>`
 
-What a device of the owner needs to join the room of a note. Header token only. Same checks as
-above (409 `blind_account`, 400 `bad_path`, 503 `host_unavailable`, 404 when the note does not
-exist). Answer:
+What a device of the owner needs to join the live room of a note.
+
+- **Blind accounts** receive a blind-mode invite (`mode: "blind"`, `room_path: "/api/blind-room/<path>"`, no `secret` — clients derive the room encryption key locally from their profile cloud key).
+- **Transparent accounts** verify the note exists (404 if missing). When the host worker is usable and matches `edit_format` (if given), the answer has `mode: "transparent"` and `room_path: "/api/room/<path>"`. When the worker is unavailable or `edit_format` does not match the server's `edit_format_version`, it falls back to blind mode (`mode: "blind"`, `fallback: true`, `fallback_reason`: `"version_mismatch"` or `"worker_unavailable"`, `room_path: "/api/blind-room/<path>"`) and still includes `secret` so transparent devices share a key. The fallback reason is recorded in `/api/admin/stats` (`blind_fallback`).
 
 ```json
 {
+  "mode": "transparent",
   "path": "notes/a.uninote",
   "secret": "<32 bytes, URL-safe base64 without padding>",
   "room_path": "/api/room/notes/a.uninote",
@@ -321,6 +323,27 @@ message keys from it with HKDF as for any invite). The client builds the WebSock
 `wss://<server>` + `room_path`. The secret is
 `HMAC-SHA256(server_secret, "<account_id>|<path>")`: stable for a note (so every device of the
 owner, and the server after a restart, get the same one) and different per note and per account.
+
+## Blind live rooms (WebSocket)
+
+### `GET /api/blind-room/{path}` (WebSocket)
+
+Sequencing relay with an op log, client-uploaded sealed snapshots, and a collection watermark. Used
+by blind accounts (which derive the session key locally from their cloud key) and by transparent
+accounts when the host worker falls back to blind mode.
+
+**Framing.** Every binary WebSocket frame has a 4-byte big-endian `header_len` (`1..=65536`), a
+UTF-8 JSON header of `header_len` bytes, and optional opaque sealed payload bytes (the server never
+inspects, decrypts, or logs payloads).
+
+- **Client -> Server:**
+  - `hello` (`peer_id`, optional `resume_token`, `last_seq`): first frame within 8 s.
+  - `op` (optional `client_seq`) + sealed payload: server assigns monotonic `seq`, stores in `blind_room_ops`, sends `ack` to sender and `op` to others.
+  - `ephemeral` + sealed payload: relayed to other peers without sequencing or persistence (wet ink, page presence, peer info).
+  - `seen` (`seq`): updates this peer's seen sequence; when `min(seen_seq)` across connected peers advances, the server broadcasts `watermark` (`seq`).
+  - `snapshot` (`seq`) + sealed payload (up to `MAX_FILE_BYTES`): written atomically to `DATA_DIR/blind_rooms/<account_id>/<room_id>.snap`; prunes `blind_room_ops` with `seq <= snapshot_seq`; replies `snapshot_ok` and broadcasts `snapshot_saved`.
+  - `bye`: clean leave.
+- **Server -> Client:** `snapshot`, `op`, `welcome` (`peer_id`, `resume_token`, `seq`, `snapshot_seq`, `peers`, `watermark`, `need_snapshot`), `ack`, `ephemeral`, `peer_joined`, `peer_left`, `watermark`, `snapshot_ok`, `snapshot_saved`, `error`.
 
 ### Limits (both)
 
@@ -403,6 +426,7 @@ used.
 ```json
 {"version": "0.0.1", "edit_format_version": 1, "uptime_secs": 3600, "users": 12, "shares": 4,
  "total_bytes": 123456, "live_rooms": 1, "sync_rooms": 3, "transparent_rooms": 0,
+ "blind_rooms": 1, "blind_fallback": null,
  "worker": {"state": "ready", "usable": true, "benched": false, "version": "0.1.0",
             "edit_format_version": 1, "reason": null}}
 ```

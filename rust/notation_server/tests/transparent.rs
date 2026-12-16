@@ -282,8 +282,11 @@ async fn a_blind_account_is_refused_with_409() {
         b"",
     )
     .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
-    assert_eq!(r.json()["error"], "blind_account");
+    assert_eq!(r.status, StatusCode::OK);
+    let body = r.json();
+    assert_eq!(body["mode"], "blind");
+    assert_eq!(body["room_path"], "/api/blind-room/a.uninote");
+    assert!(body["secret"].is_null());
     assert_eq!(app.fake.launched(), 0, "the worker was never needed");
 }
 
@@ -306,8 +309,13 @@ async fn without_a_usable_worker_the_room_answers_503_and_info_hides_the_feature
         b"",
     )
     .await;
-    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(r.json()["error"], "host_unavailable");
+    assert_eq!(r.status, StatusCode::OK);
+    let body = r.json();
+    assert_eq!(body["mode"], "blind");
+    assert_eq!(body["fallback"], true);
+    assert_eq!(body["fallback_reason"], "worker_unavailable");
+    assert_eq!(body["room_path"], "/api/blind-room/a.uninote");
+    assert!(body["secret"].is_string());
     let info = http(&app, "GET", "/api/info", None, b"").await.json();
     assert!(
         !info["features"]
@@ -315,6 +323,13 @@ async fn without_a_usable_worker_the_room_answers_503_and_info_hides_the_feature
             .unwrap()
             .iter()
             .any(|f| f == "transparent_rooms")
+    );
+    assert!(
+        info["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "blind_rooms")
     );
 }
 

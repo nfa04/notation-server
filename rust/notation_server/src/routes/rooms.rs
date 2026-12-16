@@ -5,6 +5,8 @@
 //! `Sec-WebSocket-Protocol: notation-token.<token>`. The server echoes that subprotocol back. A
 //! `?token=` query is deliberately not accepted: URLs end up in proxy logs and browser history.
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
@@ -21,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::app::AppState;
 use crate::auth::{Authorized, Mode, authorize_token};
+use crate::blind::ws::run_blind_peer;
 use crate::error::ApiError;
 use crate::ids::StorePath;
 use crate::rooms::valid_room;
@@ -40,6 +43,7 @@ pub fn routes() -> Router<AppState> {
         .route("/sync/{room}", get(sync))
         .route("/live/{room}", get(live))
         .route("/room/{*path}", get(room))
+        .route("/blind-room/{*path}", get(blind_room))
         .route("/room-invite", get(invite))
 }
 
@@ -215,6 +219,43 @@ async fn room(
     Ok(ws.on_upgrade(move |socket| run_peer(socket, session, permit, limits)))
 }
 
+/// `GET /api/blind-room/{path}` (WebSocket): the blind-mode sequencing relay for `path` in the
+/// caller's own account. Used by blind accounts and by transparent accounts when the host worker
+/// falls back to blind mode.
+async fn blind_room(
+    State(state): State<AppState>,
+    Path(raw): Path<String>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, Upgrade>,
+) -> Result<Response, ApiError> {
+    let Ok(ws) = ws else {
+        return Err(ApiError::NotFound);
+    };
+    let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
+    let who = authorize_token(&state, &token).await?;
+    let path = StorePath::parse(&raw).map_err(|_| ApiError::BadRequest("bad_path"))?;
+    let limits = state.rooms.limits.clone();
+    let busy = || ApiError::RateLimited {
+        retry_after_secs: 5,
+    };
+    let permit = state
+        .rooms
+        .sockets
+        .acquire(who.account.id)
+        .map_err(|_| busy())?;
+    let max = usize::try_from(state.blind_rooms.max_file_bytes())
+        .unwrap_or(usize::MAX)
+        .saturating_add(crate::blind::codec::MAX_HEADER_BYTES);
+    let ws = ws.max_message_size(max).max_frame_size(max);
+    let ws = match protocol {
+        Some(p) if HeaderValue::from_str(&p).is_ok() => ws.protocols([p]),
+        _ => ws,
+    };
+    let blind_rooms = Arc::clone(&state.blind_rooms);
+    let account = who.account.id;
+    Ok(ws.on_upgrade(move |socket| run_blind_peer(socket, blind_rooms, account, path, permit, limits)))
+}
+
 /// A note id or any other id the worker takes: `[A-Za-z0-9._:-]{1,128}`.
 fn valid_id(s: &str) -> bool {
     (1..=128).contains(&s.len())
@@ -225,6 +266,7 @@ fn valid_id(s: &str) -> bool {
 #[derive(Deserialize)]
 struct InviteQuery {
     path: String,
+    edit_format: Option<u32>,
 }
 
 /// `GET /api/room-invite?path=`: what a device of the owner needs to join the live room of a note.
@@ -233,7 +275,17 @@ async fn invite(
     who: Authorized,
     Query(q): Query<InviteQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let path = admit_note(&state, &who, &q.path)?;
+    let path = StorePath::parse(&q.path).map_err(|_| ApiError::BadRequest("bad_path"))?;
+    if who.account.mode == Mode::Blind {
+        return Ok(Json(json!({
+            "mode": "blind",
+            "path": path.as_str(),
+            "room_path": format!("/api/blind-room/{}", encode_path(path.as_str())),
+            "frames": "binary",
+            "token_subprotocol_prefix": TOKEN_PROTOCOL_PREFIX,
+        })));
+    }
+
     {
         let mut conn = state.db.acquire().await?;
         let row = fetch_file(&mut conn, who.account.id.as_uuid(), path.as_str()).await?;
@@ -241,11 +293,37 @@ async fn invite(
             return Err(ApiError::NotFound);
         }
     }
+
     let secret = secret_of(&state, &who, &path)?;
+    let client_mismatch = q
+        .edit_format
+        .is_some_and(|v| v != crate::EDIT_FORMAT_VERSION);
+    let worker_err = state.workers.availability().err();
+    if !client_mismatch && worker_err.is_none() {
+        return Ok(Json(json!({
+            "mode": "transparent",
+            "path": path.as_str(),
+            "secret": URL_SAFE_NO_PAD.encode(secret),
+            "room_path": format!("/api/room/{}", encode_path(path.as_str())),
+            "frames": "binary",
+            "token_subprotocol_prefix": TOKEN_PROTOCOL_PREFIX,
+        })));
+    }
+
+    let reason = if client_mismatch || matches!(worker_err, Some(Unavailable::VersionMismatch)) {
+        "version_mismatch"
+    } else {
+        "worker_unavailable"
+    };
+    state.record_fallback(reason);
+    tracing::warn!(reason = reason, "transparent room falling back to blind mode");
     Ok(Json(json!({
+        "mode": "blind",
+        "fallback": true,
+        "fallback_reason": reason,
         "path": path.as_str(),
         "secret": URL_SAFE_NO_PAD.encode(secret),
-        "room_path": format!("/api/room/{}", encode_path(path.as_str())),
+        "room_path": format!("/api/blind-room/{}", encode_path(path.as_str())),
         "frames": "binary",
         "token_subprotocol_prefix": TOKEN_PROTOCOL_PREFIX,
     })))

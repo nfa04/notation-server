@@ -74,6 +74,10 @@ impl Config {
         self.data_dir.join("store")
     }
 
+    pub fn blind_rooms_dir(&self) -> PathBuf {
+        self.data_dir.join("blind_rooms")
+    }
+
     pub fn tmp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
     }
