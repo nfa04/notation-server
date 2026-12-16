@@ -200,6 +200,7 @@ async fn the_real_worker_behind_the_real_router_opens_saves_and_closes_a_note() 
             quota_bytes: 8 * 1024 * 1024,
             keybag: b"kb",
             keybag_version: 1,
+            share_public_key: None,
         },
     )
     .await

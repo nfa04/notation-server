@@ -1,13 +1,13 @@
-//! Sharing between accounts: the people search, the shares API and the shared store routes.
+//! Sharing between accounts: the people search, share keys, the shares API and the shared store routes.
 //!
-//! An owner (a transparent account) shares a folder of their own store (`place`) with another
-//! account as `read` or `write`; the grantee accepts first. The files stay in the owner's store and
-//! count against the owner's quota. The shared store routes
-//! (`/api/store/shared/{id}/...`) work on the owner's files below `place` only: every path is
-//! relative to the place, validated as a [`StorePath`] on its own and joined below the place, so it
-//! cannot leave it. A share that is pending, unknown, someone else's, ended, or whose owner or
-//! grantee is disabled answers 404 without saying which; the grantee of a `read` share gets 403
-//! `share_read_only` on every change.
+//! An owner shares a folder of their own store (`place`) with another account as `read` or `write`;
+//! blind owners wrap the share key for the grantee's X25519 share public key (`wrapped_key`), and
+//! the grantee accepts first. The files stay in the owner's store and count against the owner's
+//! quota. The shared store routes (`/api/store/shared/{id}/...`) work on the owner's files below
+//! `place` only: every path is relative to the place, validated as a [`StorePath`] on its own and
+//! joined below the place, so it cannot leave it. A share that is pending, unknown, someone else's,
+//! ended, or whose owner or grantee is disabled answers 404 without saying which; the grantee of a
+//! `read` share gets 403 `share_read_only` on every change.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -15,6 +15,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -35,6 +37,7 @@ use crate::storemeta::like_prefix;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/people", get(people))
+        .route("/people/{username}/share-key", get(person_share_key))
         .route("/shares", get(list_owned).post(create).delete(remove_place))
         .route("/shares/incoming", get(incoming))
         .route(
@@ -86,22 +89,39 @@ fn parse_place(s: &str) -> Result<StorePath, ApiError> {
     Ok(place)
 }
 
-/// id, place, owner name, grantee id, grantee name, role, accepted, created_at
-type ShareRow = (Uuid, String, String, Uuid, String, String, bool, i64);
+/// id, place, owner name, owner mode, grantee id, grantee name, role, accepted, created_at, wrapped_key
+type ShareRow = (
+    Uuid,
+    String,
+    String,
+    String,
+    Uuid,
+    String,
+    String,
+    bool,
+    i64,
+    Option<Vec<u8>>,
+);
 
-const SHARE_SELECT: &str = "SELECT s.id, s.place, o.username, g.id, g.username, s.role, s.accepted, s.created_at \
+const SHARE_SELECT: &str = "SELECT s.id, s.place, o.username, o.mode, g.id, g.username, s.role, s.accepted, s.created_at, s.wrapped_key \
      FROM shares s JOIN accounts o ON o.id = s.owner_id JOIN accounts g ON g.id = s.grantee_id";
 
 fn share_json(r: &ShareRow) -> Value {
-    json!({
+    let sealed = r.3 == Mode::Blind.as_str() || r.9.is_some();
+    let mut v = json!({
         "id": r.0,
         "place": r.1,
         "owner": r.2,
-        "grantee": { "id": r.3, "username": r.4 },
-        "role": r.5,
-        "accepted": r.6,
-        "created_at": r.7,
-    })
+        "grantee": { "id": r.4, "username": r.5 },
+        "role": r.6,
+        "accepted": r.7,
+        "created_at": r.8,
+        "sealed": sealed,
+    });
+    if let Some(wk) = &r.9 {
+        v["wrapped_key"] = Value::String(URL_SAFE_NO_PAD.encode(wk));
+    }
+    v
 }
 
 async fn fetch_share(conn: &mut PgConnection, id: Uuid) -> Result<ShareRow, ApiError> {
@@ -143,9 +163,9 @@ async fn people(
         return Err(ApiError::BadRequest("short_query"));
     }
     let me = auth.account.id.as_uuid();
-    let rows: Vec<(Uuid, String)> = if state.settings.get().people_search {
+    let rows: Vec<(Uuid, String, Option<Vec<u8>>)> = if state.settings.get().people_search {
         sqlx::query_as(
-            "SELECT id, username FROM accounts \
+            "SELECT id, username, share_public_key FROM accounts \
              WHERE NOT disabled AND id <> $1 AND username LIKE $2 \
              ORDER BY username LIMIT $3",
         )
@@ -156,7 +176,7 @@ async fn people(
         .await?
     } else {
         sqlx::query_as(
-            "SELECT id, username FROM accounts WHERE NOT disabled AND id <> $1 AND username = $2",
+            "SELECT id, username, share_public_key FROM accounts WHERE NOT disabled AND id <> $1 AND username = $2",
         )
         .bind(me)
         .bind(&text)
@@ -165,9 +185,36 @@ async fn people(
     };
     let people: Vec<Value> = rows
         .into_iter()
-        .map(|(id, username)| json!({ "id": id, "username": username }))
+        .map(|(id, username, share_public_key)| {
+            let mut v = json!({ "id": id, "username": username });
+            if let Some(pk) = share_public_key {
+                v["share_public_key"] = Value::String(URL_SAFE_NO_PAD.encode(pk));
+            }
+            v
+        })
         .collect();
     Ok(Json(json!({ "people": people })))
+}
+
+async fn person_share_key(
+    State(state): State<AppState>,
+    _auth: Authorized,
+    Path(username): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let name = normalise_username(&username).ok_or(ApiError::NotFoundWith("no_such_person"))?;
+    let row: Option<(Uuid, String, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT id, username, share_public_key FROM accounts WHERE username = $1 AND NOT disabled",
+    )
+    .bind(&name)
+    .fetch_optional(&state.db)
+    .await?;
+    let (id, username, pk) = row.ok_or(ApiError::NotFoundWith("no_such_person"))?;
+    let pk = pk.ok_or(ApiError::NotFound)?;
+    Ok(Json(json!({
+        "id": id,
+        "username": username,
+        "share_public_key": URL_SAFE_NO_PAD.encode(pk),
+    })))
 }
 
 // ---------------------------------------------------------------- shares
@@ -177,6 +224,7 @@ struct CreateShare {
     place: String,
     username: String,
     role: String,
+    wrapped_key: Option<String>,
 }
 
 async fn create(
@@ -186,9 +234,20 @@ async fn create(
 ) -> Result<Json<Value>, ApiError> {
     let place = parse_place(&req.place)?;
     let role = Role::parse(&req.role)?;
-    // Sealed shares (a blind owner's files) come in a later phase.
-    if auth.account.mode == Mode::Blind {
-        return Err(ApiError::Conflict("mode_blind"));
+    let wrapped_key = match req.wrapped_key.as_deref() {
+        Some(s) => {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(s)
+                .map_err(|_| ApiError::BadRequest("bad_wrapped_key"))?;
+            if !(64..=512).contains(&bytes.len()) {
+                return Err(ApiError::BadRequest("bad_wrapped_key"));
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
+    if auth.account.mode == Mode::Blind && wrapped_key.is_none() {
+        return Err(ApiError::BadRequest("wrapped_key_required"));
     }
     let name = normalise_username(&req.username).ok_or(ApiError::NotFoundWith("no_such_person"))?;
     if name == auth.account.username {
@@ -205,9 +264,11 @@ async fn create(
         return Err(ApiError::BadRequest("self_share"));
     }
     let (id, inserted): (Uuid, bool) = sqlx::query_as(
-        "INSERT INTO shares (id, owner_id, place, grantee_id, role, accepted, created_at) \
-         VALUES ($1, $2, $3, $4, $5, FALSE, $6) \
-         ON CONFLICT (owner_id, place, grantee_id) DO UPDATE SET role = EXCLUDED.role \
+        "INSERT INTO shares (id, owner_id, place, grantee_id, role, accepted, created_at, wrapped_key) \
+         VALUES ($1, $2, $3, $4, $5, FALSE, $6, $7) \
+         ON CONFLICT (owner_id, place, grantee_id) DO UPDATE SET \
+             role = EXCLUDED.role, \
+             wrapped_key = COALESCE(EXCLUDED.wrapped_key, shares.wrapped_key) \
          RETURNING id, (xmax = 0)",
     )
     .bind(Uuid::new_v4())
@@ -216,6 +277,7 @@ async fn create(
     .bind(grantee)
     .bind(role.as_str())
     .bind(unix_now())
+    .bind(wrapped_key.as_deref())
     .fetch_one(&mut *tx)
     .await?;
     let action = if inserted {
@@ -425,20 +487,26 @@ async fn accept(
 // ---------------------------------------------------------------- the shared store
 
 /// What an accepted share gives the grantee: the owner, the place and whether writing is allowed.
-struct Resolved {
-    owner: AccountId,
-    place: StorePath,
-    write: bool,
-    guard: ShareGuard,
+pub(crate) struct Resolved {
+    pub(crate) owner: AccountId,
+    pub(crate) owner_mode: Mode,
+    pub(crate) owner_username: String,
+    pub(crate) place: StorePath,
+    pub(crate) write: bool,
+    pub(crate) guard: ShareGuard,
 }
 
 /// Finds the share for the calling account (the grantee), or 404 when it is unknown, someone
 /// else's, pending, or either account is disabled.
-async fn resolve(state: &AppState, auth: &Authorized, id: &str) -> Result<Resolved, ApiError> {
+pub(crate) async fn resolve(
+    state: &AppState,
+    auth: &Authorized,
+    id: &str,
+) -> Result<Resolved, ApiError> {
     let id = parse_id(id)?;
     let me = auth.account.id.as_uuid();
-    let row: Option<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT s.owner_id, s.place, s.role FROM shares s \
+    let row: Option<(Uuid, String, String, String, String)> = sqlx::query_as(
+        "SELECT s.owner_id, o.mode, o.username, s.place, s.role FROM shares s \
          JOIN accounts o ON o.id = s.owner_id JOIN accounts g ON g.id = s.grantee_id \
          WHERE s.id = $1 AND s.grantee_id = $2 AND s.accepted AND NOT o.disabled AND NOT g.disabled",
     )
@@ -446,11 +514,13 @@ async fn resolve(state: &AppState, auth: &Authorized, id: &str) -> Result<Resolv
     .bind(me)
     .fetch_optional(&state.db)
     .await?;
-    let (owner, place, role) = row.ok_or(ApiError::NotFound)?;
+    let (owner, owner_mode, owner_username, place, role) = row.ok_or(ApiError::NotFound)?;
     // A stored place that is not a valid path cannot happen; treat it as an error, not a path.
     let place = StorePath::parse(&place).map_err(|_| ApiError::Internal)?;
     Ok(Resolved {
         owner: AccountId::from_uuid(owner),
+        owner_mode: Mode::parse(&owner_mode).ok_or(ApiError::Internal)?,
+        owner_username,
         place,
         write: Role::parse(&role).map_err(|_| ApiError::Internal)? == Role::Write,
         guard: ShareGuard {
@@ -461,7 +531,7 @@ async fn resolve(state: &AppState, auth: &Authorized, id: &str) -> Result<Resolv
 }
 
 impl Resolved {
-    fn writable(&self) -> Result<(), ApiError> {
+    pub(crate) fn writable(&self) -> Result<(), ApiError> {
         if self.write {
             Ok(())
         } else {
@@ -477,7 +547,7 @@ impl Resolved {
             .map_err(|_| ApiError::BadRequest("bad_path"))
     }
 
-    fn file(&self, rel: &str) -> Result<StorePath, ApiError> {
+    pub(crate) fn file(&self, rel: &str) -> Result<StorePath, ApiError> {
         let rel = parse_rel_path(rel)?;
         self.place
             .under(&rel)

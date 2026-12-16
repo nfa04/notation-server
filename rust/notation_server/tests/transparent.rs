@@ -117,6 +117,7 @@ async fn account(app: &App, name: &str, mode: Mode) -> (AccountId, String) {
             quota_bytes: 1024 * 1024,
             keybag: b"kb",
             keybag_version: 1,
+            share_public_key: None,
         },
     )
     .await

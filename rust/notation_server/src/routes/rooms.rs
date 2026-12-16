@@ -25,10 +25,11 @@ use crate::app::AppState;
 use crate::auth::{Authorized, Mode, authorize_token};
 use crate::blind::ws::run_blind_peer;
 use crate::error::ApiError;
-use crate::ids::StorePath;
+use crate::ids::{AccountId, StorePath};
 use crate::rooms::valid_room;
 use crate::rooms::ws::{Kind, open};
-use crate::routes::store::check_shape;
+use crate::routes::shares;
+use crate::routes::store::{check_shape, parse_rel_path};
 use crate::storemeta::{fetch_file, quota_left};
 use crate::worker::ws::run_peer;
 use crate::worker::{JoinError, JoinRequest, Unavailable};
@@ -44,6 +45,8 @@ pub fn routes() -> Router<AppState> {
         .route("/live/{room}", get(live))
         .route("/room/{*path}", get(room))
         .route("/blind-room/{*path}", get(blind_room))
+        .route("/shared-room/{id}/{*path}", get(shared_room))
+        .route("/shared-blind-room/{id}/{*path}", get(shared_blind_room))
         .route("/room-invite", get(invite))
 }
 
@@ -127,49 +130,53 @@ fn join_error(e: JoinError) -> ApiError {
     }
 }
 
-/// What both transparent-room endpoints check first: the account is transparent, the path is a
-/// store path, the server has a room secret and the worker is usable.
-fn admit_note(state: &AppState, who: &Authorized, raw: &str) -> Result<StorePath, ApiError> {
-    if who.account.mode != Mode::Transparent {
+/// What both transparent-room endpoints check first: the owner account is transparent, the
+/// server has a room secret and the worker is usable.
+fn admit_transparent(state: &AppState, owner_mode: Mode) -> Result<(), ApiError> {
+    if owner_mode != Mode::Transparent {
         return Err(ApiError::Conflict("blind_account"));
     }
-    let path = StorePath::parse(raw).map_err(|_| ApiError::BadRequest("bad_path"))?;
     if state.server_secret.is_none() {
         return Err(unavailable(Unavailable::NoServerSecret));
     }
     state.workers.availability().map_err(unavailable)?;
-    Ok(path)
+    Ok(())
 }
 
-fn secret_of(state: &AppState, who: &Authorized, path: &StorePath) -> Result<[u8; 32], ApiError> {
+fn secret_of(state: &AppState, account: AccountId, path: &StorePath) -> Result<[u8; 32], ApiError> {
     let server = state
         .server_secret
         .as_ref()
         .ok_or_else(|| unavailable(Unavailable::NoServerSecret))?;
-    server.room_secret(who.account.id, path)
+    server.room_secret(account, path)
 }
 
-/// `GET /api/room/{path}` (WebSocket): the live room of the note at `path` in the caller's own
-/// store. Only the owner's devices are admitted (sharing between accounts is a later phase).
-async fn room(
-    State(state): State<AppState>,
-    Path(raw): Path<String>,
-    Query(q): Query<RoomQuery>,
-    headers: HeaderMap,
-    ws: Result<WebSocketUpgrade, Upgrade>,
+struct RoomTarget {
+    caller: AccountId,
+    owner: AccountId,
+    owner_username: String,
+    path: StorePath,
+}
+
+async fn join_transparent_room(
+    state: AppState,
+    ws: WebSocketUpgrade,
+    protocol: Option<String>,
+    target: RoomTarget,
+    q: RoomQuery,
 ) -> Result<Response, ApiError> {
-    let Ok(ws) = ws else {
-        return Err(ApiError::NotFound);
-    };
-    let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
-    let who = authorize_token(&state, &token).await?;
-    let path = admit_note(&state, &who, &raw)?;
+    let RoomTarget {
+        caller,
+        owner,
+        owner_username,
+        path,
+    } = target;
     let create = matches!(q.create.as_deref(), Some("1" | "true"));
     let note_id = match q.note_id {
         Some(id) if !valid_id(&id) => return Err(ApiError::BadRequest("bad_note_id")),
         other => other,
     };
-    let account = who.account.id.as_uuid();
+    let account = owner.as_uuid();
     {
         let mut conn = state.db.acquire().await?;
         let exists = fetch_file(&mut conn, account, path.as_str())
@@ -188,24 +195,20 @@ async fn room(
     {
         return Err(ApiError::QuotaExceeded);
     }
-    let secret = secret_of(&state, &who, &path)?;
+    let secret = secret_of(&state, owner, &path)?;
     let limits = state.rooms.limits.clone();
     let busy = || ApiError::RateLimited {
         retry_after_secs: 5,
     };
-    let permit = state
-        .rooms
-        .sockets
-        .acquire(who.account.id)
-        .map_err(|_| busy())?;
+    let permit = state.rooms.sockets.acquire(caller).map_err(|_| busy())?;
     let request = JoinRequest {
-        account: who.account.id,
+        account: owner,
         path,
         secret,
         create,
         note_id,
-        host_name: who.account.username.clone(),
-        host_uid: format!("server:{}", who.account.id),
+        host_name: owner_username,
+        host_uid: format!("server:{owner}"),
         max_peers: limits.max_peers,
         queue: limits.room_queue,
     };
@@ -217,6 +220,97 @@ async fn room(
         _ => ws,
     };
     Ok(ws.on_upgrade(move |socket| run_peer(socket, session, permit, limits)))
+}
+
+fn join_blind_room(
+    state: AppState,
+    ws: WebSocketUpgrade,
+    protocol: Option<String>,
+    caller: AccountId,
+    owner: AccountId,
+    path: StorePath,
+) -> Result<Response, ApiError> {
+    let limits = state.rooms.limits.clone();
+    let busy = || ApiError::RateLimited {
+        retry_after_secs: 5,
+    };
+    let permit = state.rooms.sockets.acquire(caller).map_err(|_| busy())?;
+    let max = usize::try_from(state.blind_rooms.max_file_bytes())
+        .unwrap_or(usize::MAX)
+        .saturating_add(crate::blind::codec::MAX_HEADER_BYTES);
+    let ws = ws.max_message_size(max).max_frame_size(max);
+    let ws = match protocol {
+        Some(p) if HeaderValue::from_str(&p).is_ok() => ws.protocols([p]),
+        _ => ws,
+    };
+    let blind_rooms = Arc::clone(&state.blind_rooms);
+    Ok(ws.on_upgrade(move |socket| {
+        run_blind_peer(socket, blind_rooms, owner, path, permit, limits)
+    }))
+}
+
+/// `GET /api/room/{path}` (WebSocket): the live room of the note at `path` in the caller's own
+/// store.
+async fn room(
+    State(state): State<AppState>,
+    Path(raw): Path<String>,
+    Query(q): Query<RoomQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, Upgrade>,
+) -> Result<Response, ApiError> {
+    let Ok(ws) = ws else {
+        return Err(ApiError::NotFound);
+    };
+    let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
+    let who = authorize_token(&state, &token).await?;
+    admit_transparent(&state, who.account.mode)?;
+    let path = StorePath::parse(&raw).map_err(|_| ApiError::BadRequest("bad_path"))?;
+    join_transparent_room(
+        state,
+        ws,
+        protocol,
+        RoomTarget {
+            caller: who.account.id,
+            owner: who.account.id,
+            owner_username: who.account.username,
+            path,
+        },
+        q,
+    )
+    .await
+}
+
+/// `GET /api/shared-room/{id}/{path}` (WebSocket): live room of a shared note for an accepted
+/// write grantee when the owner account is transparent.
+async fn shared_room(
+    State(state): State<AppState>,
+    Path((id, raw)): Path<(String, String)>,
+    Query(q): Query<RoomQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, Upgrade>,
+) -> Result<Response, ApiError> {
+    let Ok(ws) = ws else {
+        return Err(ApiError::NotFound);
+    };
+    let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
+    let who = authorize_token(&state, &token).await?;
+    let r = shares::resolve(&state, &who, &id).await?;
+    r.writable()?;
+    admit_transparent(&state, r.owner_mode)?;
+    let path = r.file(&raw)?;
+    join_transparent_room(
+        state,
+        ws,
+        protocol,
+        RoomTarget {
+            caller: who.account.id,
+            owner: r.owner,
+            owner_username: r.owner_username,
+            path,
+        },
+        q,
+    )
+    .await
 }
 
 /// `GET /api/blind-room/{path}` (WebSocket): the blind-mode sequencing relay for `path` in the
@@ -234,28 +328,26 @@ async fn blind_room(
     let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
     let who = authorize_token(&state, &token).await?;
     let path = StorePath::parse(&raw).map_err(|_| ApiError::BadRequest("bad_path"))?;
-    let limits = state.rooms.limits.clone();
-    let busy = || ApiError::RateLimited {
-        retry_after_secs: 5,
+    join_blind_room(state, ws, protocol, who.account.id, who.account.id, path)
+}
+
+/// `GET /api/shared-blind-room/{id}/{path}` (WebSocket): the blind-mode sequencing relay for a
+/// shared note, for an accepted write grantee.
+async fn shared_blind_room(
+    State(state): State<AppState>,
+    Path((id, raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, Upgrade>,
+) -> Result<Response, ApiError> {
+    let Ok(ws) = ws else {
+        return Err(ApiError::NotFound);
     };
-    let permit = state
-        .rooms
-        .sockets
-        .acquire(who.account.id)
-        .map_err(|_| busy())?;
-    let max = usize::try_from(state.blind_rooms.max_file_bytes())
-        .unwrap_or(usize::MAX)
-        .saturating_add(crate::blind::codec::MAX_HEADER_BYTES);
-    let ws = ws.max_message_size(max).max_frame_size(max);
-    let ws = match protocol {
-        Some(p) if HeaderValue::from_str(&p).is_ok() => ws.protocols([p]),
-        _ => ws,
-    };
-    let blind_rooms = Arc::clone(&state.blind_rooms);
-    let account = who.account.id;
-    Ok(ws.on_upgrade(move |socket| {
-        run_blind_peer(socket, blind_rooms, account, path, permit, limits)
-    }))
+    let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
+    let who = authorize_token(&state, &token).await?;
+    let r = shares::resolve(&state, &who, &id).await?;
+    r.writable()?;
+    let path = r.file(&raw)?;
+    join_blind_room(state, ws, protocol, who.account.id, r.owner, path)
 }
 
 /// A note id or any other id the worker takes: `[A-Za-z0-9._:-]{1,128}`.
@@ -269,20 +361,55 @@ fn valid_id(s: &str) -> bool {
 struct InviteQuery {
     path: String,
     edit_format: Option<u32>,
+    share: Option<String>,
+    mode: Option<String>,
 }
 
-/// `GET /api/room-invite?path=`: what a device of the owner needs to join the live room of a note.
+/// `GET /api/room-invite?path=`: what a device of the owner or an accepted write grantee needs to
+/// join the live room of a note.
 async fn invite(
     State(state): State<AppState>,
     who: Authorized,
     Query(q): Query<InviteQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let path = StorePath::parse(&q.path).map_err(|_| ApiError::BadRequest("bad_path"))?;
-    if who.account.mode == Mode::Blind {
+    let force_blind = match q.mode.as_deref() {
+        None | Some("transparent") => false,
+        Some("blind") => true,
+        Some(_) => return Err(ApiError::BadRequest("bad_mode")),
+    };
+
+    let (owner, owner_mode, path, transparent_room_path, blind_room_path) =
+        if let Some(ref share_id) = q.share {
+            let r = shares::resolve(&state, &who, share_id).await?;
+            r.writable()?;
+            let rel = parse_rel_path(&q.path)?;
+            let path = r.file(&q.path)?;
+            let s_enc = encode_path(share_id);
+            let r_enc = encode_path(rel.as_str());
+            (
+                r.owner,
+                r.owner_mode,
+                path,
+                format!("/api/shared-room/{s_enc}/{r_enc}"),
+                format!("/api/shared-blind-room/{s_enc}/{r_enc}"),
+            )
+        } else {
+            let path = StorePath::parse(&q.path).map_err(|_| ApiError::BadRequest("bad_path"))?;
+            let p_enc = encode_path(path.as_str());
+            (
+                who.account.id,
+                who.account.mode,
+                path,
+                format!("/api/room/{p_enc}"),
+                format!("/api/blind-room/{p_enc}"),
+            )
+        };
+
+    if owner_mode == Mode::Blind || force_blind {
         return Ok(Json(json!({
             "mode": "blind",
             "path": path.as_str(),
-            "room_path": format!("/api/blind-room/{}", encode_path(path.as_str())),
+            "room_path": blind_room_path,
             "frames": "binary",
             "token_subprotocol_prefix": TOKEN_PROTOCOL_PREFIX,
         })));
@@ -290,13 +417,13 @@ async fn invite(
 
     {
         let mut conn = state.db.acquire().await?;
-        let row = fetch_file(&mut conn, who.account.id.as_uuid(), path.as_str()).await?;
+        let row = fetch_file(&mut conn, owner.as_uuid(), path.as_str()).await?;
         if row.is_none() {
             return Err(ApiError::NotFound);
         }
     }
 
-    let secret = secret_of(&state, &who, &path)?;
+    let secret = secret_of(&state, owner, &path)?;
     let client_mismatch = q
         .edit_format
         .is_some_and(|v| v != crate::EDIT_FORMAT_VERSION);
@@ -306,7 +433,7 @@ async fn invite(
             "mode": "transparent",
             "path": path.as_str(),
             "secret": URL_SAFE_NO_PAD.encode(secret),
-            "room_path": format!("/api/room/{}", encode_path(path.as_str())),
+            "room_path": transparent_room_path,
             "frames": "binary",
             "token_subprotocol_prefix": TOKEN_PROTOCOL_PREFIX,
         })));
@@ -328,7 +455,7 @@ async fn invite(
         "fallback_reason": reason,
         "path": path.as_str(),
         "secret": URL_SAFE_NO_PAD.encode(secret),
-        "room_path": format!("/api/blind-room/{}", encode_path(path.as_str())),
+        "room_path": blind_room_path,
         "frames": "binary",
         "token_subprotocol_prefix": TOKEN_PROTOCOL_PREFIX,
     })))

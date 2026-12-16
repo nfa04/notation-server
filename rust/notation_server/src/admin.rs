@@ -108,6 +108,7 @@ pub async fn create_admin_with_key(
             quota_bytes,
             keybag: &[],
             keybag_version: 0,
+            share_public_key: None,
         },
     )
     .await?;

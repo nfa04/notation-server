@@ -9,7 +9,7 @@ tokens) are URL-safe base64 without padding. Timestamps are unix seconds. Errors
 
 | Status | `error` | Meaning |
 |---|---|---|
-| 400 | `bad_ttl`, `bad_registration`, `bad_quota`, `bad_limit`, `empty_patch`, `confirm_required`, `confirm_mismatch` (admin API), `bad_path`, `bad_role`, `self_share`, `short_query`, `bad_username`, `bad_auth_key`, `bad_keybag`, `keybag_too_large`, `move_into_itself`, `body_read_failed` | the request is wrong |
+| 400 | `bad_ttl`, `bad_registration`, `bad_quota`, `bad_limit`, `empty_patch`, `confirm_required`, `confirm_mismatch` (admin API), `bad_path`, `bad_role`, `bad_mode`, `bad_share_key`, `bad_wrapped_key`, `wrapped_key_required`, `self_share`, `short_query`, `bad_username`, `bad_auth_key`, `bad_keybag`, `keybag_too_large`, `move_into_itself`, `body_read_failed` | the request is wrong |
 | 401 | `unauthorized`, `invalid_credentials` | no token, a bad or revoked token, a disabled account; a wrong key or unknown user (the two look the same) |
 | 403 | `invalid_invite` | invite unknown, used, expired or made for another name (not told apart) |
 | 403 | `registration_closed` | an admin closed registration (`/admin/settings`) |
@@ -17,7 +17,7 @@ tokens) are URL-safe base64 without padding. Timestamps are unix seconds. Errors
 | 403 | `forbidden` | an `/api/admin` route with the token of an ordinary account |
 | 404 | `not_found` | |
 | 404 | `no_such_person` | `POST /shares`: the username is unknown or disabled |
-| 409 | `mode_fixed`, `self_protected`, `last_admin` (admin API), `mode_blind` (sharing from a blind account), `room_open`, `username_taken`, `path_is_file`, `path_is_directory` | |
+| 409 | `mode_fixed`, `self_protected`, `last_admin` (admin API), `room_open`, `username_taken`, `path_is_file`, `path_is_directory` | |
 | 412 | `precondition_failed` | `If-Match` / `If-None-Match` / `base_version` did not hold |
 | 413 | `file_too_large` | over `MAX_FILE_BYTES` |
 | 429 | `rate_limited` | `Retry-After` says how many seconds; also a full room or too many open sockets (WebSocket routes) |
@@ -32,7 +32,7 @@ revoked.
 ### `GET /api/info`
 ```json
 {"name": "notation-server", "version": "0.0.1", "edit_format_version": 1,
- "features": ["accounts", "invites", "devices", "keybag", "store", "sync_rooms", "live_rooms", "blind_rooms"],
+ "features": ["accounts", "invites", "devices", "keybag", "store", "sync_rooms", "live_rooms", "blind_rooms", "sealed_shares", "shared_rooms"],
  "registration": "invite", "max_file_bytes": 67108864}
 ```
 
@@ -44,7 +44,8 @@ revoked.
 ### `POST /api/auth/register`
 ```json
 {"invite": "<invite token>", "username": "alice", "auth_key": "<43 chars>",
- "mode": "blind", "keybag": "<base64, at most 64 KiB>", "device_name": "Pixel"}
+ "mode": "blind", "keybag": "<base64, at most 64 KiB>", "device_name": "Pixel",
+ "share_public_key": "<optional 32-byte X25519 public key, base64url>"}
 ```
 `username`: 3 to 32 characters of `a-z 0-9 . _ -` (lower-cased by the server). `auth_key` is the
 32-byte key the client derives from the password. `mode` is `blind` or `transparent`; the
@@ -66,6 +67,10 @@ Revokes the calling device's token. 204.
 `{"keybag": "<base64>", "base_version": 1}` and answers `{"version": 2}`; 412 when
 `base_version` is no longer the stored version (someone else changed it). Registration stores
 version 1; an account made by `admin create --auth-key-stdin` starts with an empty keybag at version 0.
+
+### `GET /api/account/share-key`, `PUT /api/account/share-key`
+`GET` answers `{"share_public_key": "<32-byte X25519 public key>"}` or 404 if none is set yet.
+`PUT` takes `{"share_public_key": "<base64url 32 bytes>"}` and answers 204 (or 400 `bad_share_key`).
 
 ### `GET /api/devices`
 `{"devices": [{"id", "name", "created_at", "last_seen", "current"}]}` (revoked ones are not listed).
@@ -129,29 +134,35 @@ when `from` is gone (204). A path inside the other is 400 `move_into_itself`.
 An owner shares a folder of their own store (`place`, a path inside it such as
 `Notation Shares/Physics (Notation 3fa9c1)`) with another account as `read` or `write`. The grantee
 must accept before the share can be used. The files stay in the owner's store and count against the
-**owner's** quota. In this phase the owner must be a **transparent** account (a blind owner's files
-are sealed; sealed shares come later): `POST /api/shares` from a blind account is 409 `mode_blind`.
+**owner's** quota. Both transparent and blind owners may share: blind owners (and sealed shares)
+include an opaque `wrapped_key` (64..=512 bytes, wrapped to the grantee's X25519 share public key).
 Recipients may be of either mode.
 
 A share is a JSON object
 ```json
 {"id": "uuid", "place": "Notation Shares/Physics (Notation 3fa9c1)", "owner": "alice",
  "grantee": {"id": "uuid", "username": "bob"}, "role": "write", "accepted": false,
- "created_at": 1760000000}
+ "created_at": 1760000000, "sealed": false, "wrapped_key": "<optional base64url>"}
 ```
 
 ### `GET /api/people?q=<text>`
-`{"people": [{"id", "username"}]}`: enabled accounts whose username starts with `q` (case
-insensitive), at most 10, never the caller, ordered by name. `q` is at least 2 characters (400
-`short_query`). Rate limited per address and per account. When the admin turns `people_search` off,
-only an exact username matches.
+`{"people": [{"id", "username", "share_public_key"}]}` (with `"share_public_key"` when set): enabled
+accounts whose username starts with `q` (case insensitive), at most 10, never the caller, ordered by
+name. `q` is at least 2 characters (400 `short_query`). Rate limited per address and per account. When
+the admin turns `people_search` off, only an exact username matches.
+
+### `GET /api/people/{username}/share-key`
+Answers `{"id", "username", "share_public_key"}` for an enabled account, 404 `no_such_person` when
+unknown/disabled, or 404 `not_found` if that account has not published a share public key yet.
 
 ### `POST /api/shares`
-`{"place", "username", "role"}` gives the share (200). It creates the share, or, when the owner
-already shares this place with this person, changes its role (the id and the acceptance stay).
+`{"place", "username", "role", "wrapped_key"?}` gives the share (200). It creates the share, or,
+when the owner already shares this place with this person, changes its role (and updates
+`wrapped_key` if given; the id and the acceptance stay).
 `place` is validated like a store path, a trailing `/` is dropped, and it may not be the whole
-store (400 `bad_path`); `role` is `read` or `write` (400 `bad_role`). 400 `self_share`; 404
-`no_such_person` (unknown or disabled); 409 `mode_blind`.
+store (400 `bad_path`); `role` is `read` or `write` (400 `bad_role`). `wrapped_key`, when present,
+must decode to 64..=512 bytes (400 `bad_wrapped_key`) and is required for `blind` owners (400
+`wrapped_key_required`). 400 `self_share`; 404 `no_such_person` (unknown or disabled).
 
 ### `GET /api/shares?place=<place>`
 `{"shares": [share]}` the caller owns, for one place or (without `place`) all of them.
@@ -300,12 +311,21 @@ from the last file the worker wrote. Within the delay the endpoint answers 503; 
 a row the worker is benched for 5 minutes (`/api/info` stops listing `transparent_rooms`).
 Sessions do not resume across a restart (the worker holds the live state).
 
-### `GET /api/room-invite?path=<path>&edit_format=<u32>`
+### `GET /api/room-invite?path=<path>&edit_format=<u32>&share=<id>&mode=<blind|transparent>`
 
-What a device of the owner needs to join the live room of a note.
+What a device of the owner (or an accepted `write` grantee when `share=<id>` is set) needs to join
+the live room of a note.
 
-- **Blind accounts** receive a blind-mode invite (`mode: "blind"`, `room_path: "/api/blind-room/<path>"`, no `secret` — clients derive the room encryption key locally from their profile cloud key).
-- **Transparent accounts** verify the note exists (404 if missing). When the host worker is usable and matches `edit_format` (if given), the answer has `mode: "transparent"` and `room_path: "/api/room/<path>"`. When the worker is unavailable or `edit_format` does not match the server's `edit_format_version`, it falls back to blind mode (`mode: "blind"`, `fallback: true`, `fallback_reason`: `"version_mismatch"` or `"worker_unavailable"`, `room_path: "/api/blind-room/<path>"`) and still includes `secret` so transparent devices share a key. The fallback reason is recorded in `/api/admin/stats` (`blind_fallback`).
+- When `share=<id>` is set, `path` is relative to the shared place, the caller must be an accepted
+  `write` grantee (pending/unknown/disabled shares answer 404; `read` shares answer 403 `share_read_only`),
+  and returned `room_path` points to `/api/shared-room/{id}/{rel}` or `/api/shared-blind-room/{id}/{rel}`.
+- **Blind owners** or **`mode=blind`** receive a blind-mode invite (`mode: "blind"`, no `secret` —
+  clients derive the room encryption key locally). Invalid `mode` answers 400 `bad_mode`.
+- **Transparent owners** verify the note exists (404 if missing). When the host worker is usable and matches `edit_format` (if given), the answer has `mode: "transparent"` and `room_path: "/api/room/<path>"` (or `/api/shared-room/{id}/{rel}`). When the worker is unavailable or `edit_format` does not match the server's `edit_format_version`, it falls back to blind mode (`mode: "blind"`, `fallback: true`, `fallback_reason`: `"version_mismatch"` or `"worker_unavailable"`, `room_path: "/api/blind-room/<path>"` or `/api/shared-blind-room/{id}/{rel}`) and still includes `secret` so participants share a key. The fallback reason is recorded in `/api/admin/stats` (`blind_fallback`).
+
+### `GET /api/shared-room/{id}/{path}` (WebSocket)
+Joins the owner's transparent live room at `<place>/<path>` for an accepted `write` grantee
+(`403 share_read_only` for `read`, `404` otherwise, `409 blind_account` if the owner is blind).
 
 ```json
 {
@@ -326,11 +346,12 @@ owner, and the server after a restart, get the same one) and different per note 
 
 ## Blind live rooms (WebSocket)
 
-### `GET /api/blind-room/{path}` (WebSocket)
+### `GET /api/blind-room/{path}`, `GET /api/shared-blind-room/{id}/{path}` (WebSocket)
 
 Sequencing relay with an op log, client-uploaded sealed snapshots, and a collection watermark. Used
-by blind accounts (which derive the session key locally from their cloud key) and by transparent
-accounts when the host worker falls back to blind mode.
+by blind accounts (which derive the session key locally from their cloud key), by transparent
+accounts when the host worker falls back to blind mode, and by accepted `write` grantees joining a
+shared note's blind room (`403 share_read_only` for `read`, `404` otherwise).
 
 **Framing.** Every binary WebSocket frame has a 4-byte big-endian `header_len` (`1..=65536`), a
 UTF-8 JSON header of `header_len` bytes, and optional opaque sealed payload bytes (the server never

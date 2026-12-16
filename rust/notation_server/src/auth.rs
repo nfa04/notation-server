@@ -110,6 +110,7 @@ pub struct NewAccount<'a> {
     pub quota_bytes: i64,
     pub keybag: &'a [u8],
     pub keybag_version: i64,
+    pub share_public_key: Option<&'a [u8]>,
 }
 
 /// Inserts an account and its keybag row. A taken username is `Conflict("username_taken")`.
@@ -121,8 +122,8 @@ pub async fn insert_account(
     let salt = random_bytes::<16>()?;
     let hash = new.key.hash_with(&salt)?;
     let res = sqlx::query(
-        "INSERT INTO accounts (id, username, auth_salt, auth_hash, mode, is_admin, quota_bytes, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO accounts (id, username, auth_salt, auth_hash, mode, is_admin, quota_bytes, created_at, share_public_key) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(id.as_uuid())
     .bind(new.username)
@@ -132,6 +133,7 @@ pub async fn insert_account(
     .bind(new.is_admin)
     .bind(new.quota_bytes)
     .bind(unix_now())
+    .bind(new.share_public_key)
     .execute(&mut *conn)
     .await;
     if let Err(e) = res {

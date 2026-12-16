@@ -49,11 +49,15 @@ either mode (the folder layout is part of the sync design).
 - An owner shares a folder of their own store with another account (`read` or `write`); the
   grantee must accept. Files stay in the owner's directory, are charged to the owner's quota, and
   keep the owner's ETags.
-- **Transparent-owner rule.** Only a transparent account can share (409 `mode_blind` otherwise):
-  its files are readable by the server anyway, so sharing them adds no new exposure. A blind
-  owner's files are sealed, and a grantee would need a key; sealed shares are a later phase. A
-  grantee of any mode can receive a share, and what they read or write through it is plain: a
-  blind grantee must know that the shared folder is not sealed.
+- **Transparent vs. sealed sharing.** A transparent owner's files are readable by the server anyway,
+  so sharing them adds no new exposure (`wrapped_key` is optional). A blind owner's files are
+  client-encrypted, so the server requires an opaque `wrapped_key` (`400 wrapped_key_required`,
+  64..=512 bytes) encrypted to the grantee's X25519 share public key (`accounts.share_public_key`);
+  the server stores and delivers `wrapped_key` without ever holding the private key or share key.
+- **Shared live rooms.** Accepted `write` grantees can join the owner's transparent live room via
+  `/api/shared-room/{id}/{path}` or blind relay via `/api/shared-blind-room/{id}/{path}`
+  (`/api/room-invite?share={id}`). `read` grantees are rejected with `403 share_read_only`, and
+  pending, ended, or foreign shares answer `404`.
 - **What a grantee can do:** list, read, and (role `write`) create, overwrite, move and delete
   files **below the place only**, and leave the share. **What they cannot:** see anything outside
   the place or the owner's other shares, remove or move the place itself, change the role, share
@@ -182,4 +186,4 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
 
 ## Not in this phase
 
-TLS (run behind a reverse proxy such as Caddy), sealed sharing from blind accounts and live rooms on shared notes (a room admits only its owner's devices), converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.
+TLS (run behind a reverse proxy such as Caddy), converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.

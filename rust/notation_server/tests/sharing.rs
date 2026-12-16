@@ -13,9 +13,10 @@ use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::fake_worker::Fake;
-use common::{WAIT, open};
+use common::{Client, WAIT, next_binary, open, send_binary};
 use notation_server::app::{AppState, router};
 use notation_server::auth::{AuthKey, Mode, NewAccount, insert_account, insert_device};
+use notation_server::blind::codec::{decode_raw, encode_frame};
 use notation_server::config::Config;
 use notation_server::db;
 use notation_server::ids::AccountId;
@@ -117,6 +118,7 @@ async fn account(app: &App, name: &str, mode: Mode) -> (AccountId, String) {
             quota_bytes: 1024 * 1024,
             keybag: b"kb",
             keybag_version: 1,
+            share_public_key: None,
         },
     )
     .await
@@ -483,7 +485,7 @@ async fn creating_a_share_validates_and_updates_the_role_of_an_existing_one() {
     assert_eq!(second["id"], first["id"]);
     assert_eq!(second["role"], "write");
     assert_eq!(second["accepted"], true);
-    // a blind owner cannot share (sealed shares come later), but may receive
+    // a blind owner must supply wrapped_key to share, and may receive any share
     let (_, blind) = account(&app, "blindy", Mode::Blind).await;
     let r = api(
         &app,
@@ -493,10 +495,19 @@ async fn creating_a_share_validates_and_updates_the_role_of_an_existing_one() {
         json!({"place": "x", "username": "bobby", "role": "read"}),
     )
     .await;
-    assert_eq!(r.status, StatusCode::CONFLICT);
-    assert_eq!(r.json()["error"], "mode_blind");
-    let r = post(json!({"place": "other", "username": "blindy", "role": "read"})).await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"], "wrapped_key_required");
+    let r = post(json!({"place": "other", "username": "bobby", "role": "read"})).await;
+    let other_r = api(
+        &app,
+        "POST",
+        "/api/shares",
+        Some(&t.alice.1),
+        json!({"place": "other", "username": "blindy", "role": "read"}),
+    )
+    .await;
+    assert_eq!(other_r.status, StatusCode::OK);
+    let _ = r;
 }
 
 #[tokio::test]
@@ -1417,4 +1428,351 @@ async fn sharing_is_counted_in_the_stats_and_written_to_the_audit_log_without_co
     );
     let text = String::from_utf8_lossy(&r.body).into_owned();
     assert!(!text.contains("Physics") && !text.contains("Notation Shares"));
+}
+
+async fn send_f(c: &mut Client, header: Value, payload: &[u8]) {
+    let bytes = encode_frame(&header, payload).expect("encode");
+    send_binary(c, &bytes).await;
+}
+
+async fn recv_f(c: &mut Client) -> (Value, Vec<u8>) {
+    let bytes = next_binary(c).await.expect("binary frame");
+    let (h, p) = decode_raw(&bytes).expect("decode");
+    (h, p.to_vec())
+}
+
+#[tokio::test]
+async fn share_keys_and_sealed_shares_work_end_to_end() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let (_, blind) = account(&app, "blindy", Mode::Blind).await;
+    let (_, bob) = account(&app, "bobby", Mode::Transparent).await;
+
+    // Missing share key returns 404.
+    assert_eq!(
+        api(&app, "GET", "/api/account/share-key", Some(&bob), Value::Null)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api(
+            &app,
+            "GET",
+            "/api/people/bobby/share-key",
+            Some(&blind),
+            Value::Null
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Invalid key length is rejected.
+    let bad = api(
+        &app,
+        "PUT",
+        "/api/account/share-key",
+        Some(&bob),
+        json!({"share_public_key": URL_SAFE_NO_PAD.encode([1u8; 16])}),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad.json()["error"], "bad_share_key");
+
+    // Valid 32-byte key is stored and exposed in /api/people and /api/people/{username}/share-key.
+    let pk = URL_SAFE_NO_PAD.encode([7u8; 32]);
+    assert_eq!(
+        api(
+            &app,
+            "PUT",
+            "/api/account/share-key",
+            Some(&bob),
+            json!({"share_public_key": pk}),
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api(&app, "GET", "/api/account/share-key", Some(&bob), Value::Null)
+            .await
+            .json()["share_public_key"],
+        pk
+    );
+    let people = api(&app, "GET", "/api/people?q=bo", Some(&blind), Value::Null)
+        .await
+        .json();
+    assert_eq!(people["people"][0]["share_public_key"], pk);
+    let one = api(
+        &app,
+        "GET",
+        "/api/people/bobby/share-key",
+        Some(&blind),
+        Value::Null,
+    )
+    .await
+    .json();
+    assert_eq!(one["share_public_key"], pk);
+
+    // Bad wrapped_key length is rejected.
+    let short_wk = api(
+        &app,
+        "POST",
+        "/api/shares",
+        Some(&blind),
+        json!({
+            "place": "SealedPlace",
+            "username": "bobby",
+            "role": "write",
+            "wrapped_key": URL_SAFE_NO_PAD.encode([9u8; 20]),
+        }),
+    )
+    .await;
+    assert_eq!(short_wk.status, StatusCode::BAD_REQUEST);
+    assert_eq!(short_wk.json()["error"], "bad_wrapped_key");
+
+    // Valid wrapped_key lets blind owner create a sealed share.
+    let wk = URL_SAFE_NO_PAD.encode([11u8; 104]);
+    let created = api(
+        &app,
+        "POST",
+        "/api/shares",
+        Some(&blind),
+        json!({
+            "place": "SealedPlace",
+            "username": "bobby",
+            "role": "write",
+            "wrapped_key": wk,
+        }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK);
+    let cj = created.json();
+    assert_eq!(cj["sealed"], true);
+    assert_eq!(cj["wrapped_key"], wk);
+    let share_id = cj["id"].as_str().expect("id").to_owned();
+
+    let inc = api(
+        &app,
+        "GET",
+        "/api/shares/incoming",
+        Some(&bob),
+        Value::Null,
+    )
+    .await
+    .json();
+    assert_eq!(inc["shares"][0]["sealed"], true);
+    assert_eq!(inc["shares"][0]["wrapped_key"], wk);
+
+    accept(&app, &bob, &share_id).await;
+    assert_eq!(
+        http(&app, "PUT", &s(&share_id, "file/blob.bin"), Some(&bob), b"cipher")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let got = http(&app, "GET", &s(&share_id, "file/blob.bin"), Some(&bob), b"").await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.body, b"cipher");
+}
+
+#[tokio::test]
+async fn shared_live_rooms_enforce_acl_and_relay_edits() {
+    let Some(app) = setup(true).await else {
+        return;
+    };
+    let t = trio(&app).await;
+    put_file(&app, &t.alice.1, &format!("{PLACE_URI}/note.uninote"), b"v1").await;
+
+    let read_id = share(&app, &t.alice.1, PLACE, "bobby", "read").await;
+    accept(&app, &t.bob.1, &read_id).await;
+    let write_id = share(&app, &t.alice.1, PLACE, "carol1", "write").await;
+
+    // Pending share -> 404.
+    assert_eq!(
+        api(
+            &app,
+            "GET",
+            &format!("/api/room-invite?path=note.uninote&share={write_id}"),
+            Some(&t.carol.1),
+            Value::Null,
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+
+    // Accepted read share -> 403 share_read_only across invite, shared-room, and shared-blind-room.
+    let read_inv = api(
+        &app,
+        "GET",
+        &format!("/api/room-invite?path=note.uninote&share={read_id}"),
+        Some(&t.bob.1),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(read_inv.status, StatusCode::FORBIDDEN);
+    assert_eq!(read_inv.json()["error"], "share_read_only");
+    assert_eq!(
+        ws(&app, &format!("/api/shared-room/{read_id}/note.uninote"), &t.bob.1)
+            .await
+            .err(),
+        Some(403)
+    );
+    assert_eq!(
+        ws(
+            &app,
+            &format!("/api/shared-blind-room/{read_id}/note.uninote"),
+            &t.bob.1
+        )
+        .await
+        .err(),
+        Some(403)
+    );
+
+    accept(&app, &t.carol.1, &write_id).await;
+
+    // Bad mode query parameter -> 400.
+    let bad_mode = api(
+        &app,
+        "GET",
+        &format!("/api/room-invite?path=note.uninote&share={write_id}&mode=other"),
+        Some(&t.carol.1),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(bad_mode.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_mode.json()["error"], "bad_mode");
+
+    // Accepted write grantee gets owner's room secret and /api/shared-room path.
+    let owner_inv = api(
+        &app,
+        "GET",
+        &format!("/api/room-invite?path={PLACE_URI}/note.uninote"),
+        Some(&t.alice.1),
+        Value::Null,
+    )
+    .await
+    .json();
+    let carol_inv = api(
+        &app,
+        "GET",
+        &format!("/api/room-invite?path=note.uninote&share={write_id}"),
+        Some(&t.carol.1),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(carol_inv.status, StatusCode::OK);
+    let cj = carol_inv.json();
+    assert_eq!(cj["mode"], "transparent");
+    assert_eq!(cj["secret"], owner_inv["secret"]);
+    assert_eq!(cj["room_path"], format!("/api/shared-room/{write_id}/note.uninote"));
+
+    // Carol can open the shared transparent room.
+    let c_ws = ws(
+        &app,
+        &format!("/api/shared-room/{write_id}/note.uninote"),
+        &t.carol.1,
+    )
+    .await
+    .expect("shared-room upgrade");
+    drop(c_ws);
+    assert!(eventually(|| app.workers.room_count() == 0).await);
+
+    // mode=blind returns shared-blind-room path.
+    let blind_q = api(
+        &app,
+        "GET",
+        &format!("/api/room-invite?path=note.uninote&share={write_id}&mode=blind"),
+        Some(&t.carol.1),
+        Value::Null,
+    )
+    .await
+    .json();
+    assert_eq!(blind_q["mode"], "blind");
+    assert_eq!(
+        blind_q["room_path"],
+        format!("/api/shared-blind-room/{write_id}/note.uninote")
+    );
+
+    // Blind owner + transparent grantee share a blind room via /api/blind-room and /api/shared-blind-room.
+    let (_, blind) = account(&app, "blind2", Mode::Blind).await;
+    let wk = URL_SAFE_NO_PAD.encode([13u8; 104]);
+    let sealed_id = api(
+        &app,
+        "POST",
+        "/api/shares",
+        Some(&blind),
+        json!({
+            "place": "SealedPlace",
+            "username": "carol1",
+            "role": "write",
+            "wrapped_key": wk,
+        }),
+    )
+    .await
+    .json()["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    accept(&app, &t.carol.1, &sealed_id).await;
+
+    let blind_inv = api(
+        &app,
+        "GET",
+        &format!("/api/room-invite?path=n1.uninote&share={sealed_id}"),
+        Some(&t.carol.1),
+        Value::Null,
+    )
+    .await
+    .json();
+    assert_eq!(blind_inv["mode"], "blind");
+    assert_eq!(
+        blind_inv["room_path"],
+        format!("/api/shared-blind-room/{sealed_id}/n1.uninote")
+    );
+
+    let mut owner_ws = ws(&app, "/api/blind-room/SealedPlace/n1.uninote", &blind)
+        .await
+        .expect("owner blind ws");
+    send_f(
+        &mut owner_ws,
+        json!({"t": "hello", "peer_id": "owner-dev"}),
+        b"",
+    )
+    .await;
+    let (h, _) = recv_f(&mut owner_ws).await;
+    assert_eq!(h["t"], "welcome");
+
+    let mut guest_ws = ws(
+        &app,
+        &format!("/api/shared-blind-room/{sealed_id}/n1.uninote"),
+        &t.carol.1,
+    )
+    .await
+    .expect("guest blind ws");
+    send_f(
+        &mut guest_ws,
+        json!({"t": "hello", "peer_id": "carol-dev"}),
+        b"",
+    )
+    .await;
+    let (h, _) = recv_f(&mut guest_ws).await;
+    assert_eq!(h["t"], "welcome");
+    // Owner receives peer_joined.
+    let (h, _) = recv_f(&mut owner_ws).await;
+    assert_eq!(h["t"], "peer_joined");
+
+    // Grantee sends an op, owner receives it verbatim.
+    send_f(
+        &mut guest_ws,
+        json!({"t": "op", "client_seq": 1}),
+        b"sealed-op-bytes",
+    )
+    .await;
+    let (h, payload) = recv_f(&mut owner_ws).await;
+    assert_eq!(h["t"], "op");
+    assert_eq!(payload, b"sealed-op-bytes");
 }

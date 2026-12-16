@@ -33,6 +33,10 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/keybag", get(get_keybag).put(put_keybag))
+        .route(
+            "/account/share-key",
+            get(get_share_key).put(put_share_key),
+        )
         .route("/devices", get(list_devices))
         .route("/devices/{id}", delete(revoke_device))
 }
@@ -55,6 +59,16 @@ fn decode_keybag(s: &str) -> Result<Vec<u8>, ApiError> {
     Ok(raw)
 }
 
+pub(crate) fn decode_share_public_key(s: &str) -> Result<Vec<u8>, ApiError> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(s)
+        .map_err(|_| ApiError::BadRequest("bad_share_key"))?;
+    if raw.len() != 32 {
+        return Err(ApiError::BadRequest("bad_share_key"));
+    }
+    Ok(raw)
+}
+
 #[derive(Serialize)]
 struct SessionResponse {
     device_token: String,
@@ -73,6 +87,7 @@ struct RegisterRequest {
     mode: Mode,
     keybag: String,
     device_name: Option<String>,
+    share_public_key: Option<String>,
 }
 
 async fn register(
@@ -88,6 +103,11 @@ async fn register(
     }
     let key = AuthKey::parse(&req.auth_key).ok_or(ApiError::BadRequest("bad_auth_key"))?;
     let keybag = decode_keybag(&req.keybag)?;
+    let share_public_key = req
+        .share_public_key
+        .as_deref()
+        .map(decode_share_public_key)
+        .transpose()?;
     let invite = InviteToken::parse(&req.invite).ok_or(ApiError::Forbidden("invalid_invite"))?;
     let device_name = clean_device_name(req.device_name.as_deref());
 
@@ -118,6 +138,7 @@ async fn register(
             quota_bytes: quota,
             keybag: &keybag,
             keybag_version: 1,
+            share_public_key: share_public_key.as_deref(),
         },
     )
     .await?;
@@ -307,4 +328,40 @@ async fn put_keybag(
     .await?;
     let (version,) = row.ok_or(ApiError::PreconditionFailed)?;
     Ok(Json(serde_json::json!({ "version": version })))
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShareKeyBody {
+    share_public_key: String,
+}
+
+async fn get_share_key(
+    State(state): State<AppState>,
+    auth: Authorized,
+) -> Result<Json<ShareKeyBody>, ApiError> {
+    let row: Option<(Option<Vec<u8>>,)> =
+        sqlx::query_as("SELECT share_public_key FROM accounts WHERE id = $1")
+            .bind(auth.account.id.as_uuid())
+            .fetch_optional(&state.db)
+            .await?;
+    let bytes = row
+        .and_then(|(b,)| b)
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(ShareKeyBody {
+        share_public_key: URL_SAFE_NO_PAD.encode(bytes),
+    }))
+}
+
+async fn put_share_key(
+    State(state): State<AppState>,
+    auth: Authorized,
+    Json(req): Json<ShareKeyBody>,
+) -> Result<StatusCode, ApiError> {
+    let bytes = decode_share_public_key(&req.share_public_key)?;
+    sqlx::query("UPDATE accounts SET share_public_key = $2 WHERE id = $1")
+        .bind(auth.account.id.as_uuid())
+        .bind(bytes)
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
