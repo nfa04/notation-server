@@ -687,7 +687,10 @@ async fn changing_the_password_replaces_key_and_keybag_and_closes_other_devices(
     assert_eq!(r.json()["keybag"], kb(b"new"));
     assert_eq!(r.json()["version"], 2);
     send_f(&mut a, json!({"t": "op", "client_seq": 1}), b"mine").await;
-    let (ack, _) = recv_f(&mut a).await;
+    let mut ack = recv_f(&mut a).await.0;
+    while ack["t"] == "peer_joined" || ack["t"] == "peer_left" {
+        ack = recv_f(&mut a).await.0;
+    }
     assert_eq!(ack["t"], "ack");
     // old key no longer logs in, the new one does
     assert_eq!(login(&app, 5).await.status(), StatusCode::UNAUTHORIZED);
