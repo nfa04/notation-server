@@ -17,6 +17,7 @@ pub async fn info(State(state): State<AppState>) -> Json<Value> {
         "blind_rooms",
         "sealed_shares",
         "shared_rooms",
+        "password_change",
     ];
     if state.transparent_rooms_usable() {
         features.push("transparent_rooms");

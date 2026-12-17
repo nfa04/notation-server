@@ -197,4 +197,4 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
 
 ## Not in this phase
 
-TLS (run behind a reverse proxy such as Caddy), converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.
+TLS (run behind a reverse proxy such as Caddy), converting an account between blind and transparent, and the wire-format vectors with the app.

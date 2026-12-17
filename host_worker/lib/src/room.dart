@@ -7,6 +7,8 @@ import 'package:notation_content/collab/replica.dart';
 import 'package:notation_content/collab/session.dart';
 import 'package:notation_content/data/note_data.dart';
 import 'package:notation_content/data/note_file.dart';
+import 'package:notation_content/data/note_pdfs.dart';
+import 'package:notation_content/pdf/page_arrangement.dart';
 import 'package:notation_content/models/canvas_models.dart';
 // (the plain-VM copy of dart:ui's Offset: the analyzer of a program without Flutter cannot resolve the shim that picks it, see ui_types.dart)
 // ignore: implementation_imports
@@ -73,6 +75,11 @@ class HostRoom {
   late NoteData _note;
   ParsedNoteFile? _parsed;
   final Map<String, ({Uint8List bytes, String extension})> _images = {};
+
+  /// The PDF of the note (the first file of a note with several) and the other files, as the note's store blobs (the note file's `source.pdf`
+  /// and `pdfs/<n>.pdf`) have them. They change when a guest replaces the PDF.
+  Uint8List? _pdf;
+  List<Uint8List> _morePdfs = [];
   DateTime Function() clock;
 
   /// The zone the room runs in (see `HostWorker`): an error nobody catches in it ends this room.
@@ -117,6 +124,8 @@ class HostRoom {
     _parsed = parsed;
     _note = parsed.note;
     _images.addAll(parsed.images);
+    _pdf = parsed.pdf;
+    _morePdfs = [...parsed.morePdfs];
   }
 
   void _start() {
@@ -133,10 +142,72 @@ class HostRoom {
         return 'image:$id.$ext';
       },
       onNoteField: (f, d) => Replica.applyNoteField(_note, f, d),
+      pdf: _providePdf,
+      onPages: _arrangePdf,
+      onPdf: _replacePdf,
+      onLayout: _relayoutPdf,
     );
     _session = CollabSession.host(invite, _transport, binding, name: config.hostName, userId: config.hostUid);
     // the server has let the guest in already (it is signed in, and holds the secret): nobody here is asked
     _session.trust = (_) => true;
+  }
+
+  /// The PDF (or PDFs, with the table of their pages) of the note, for a guest who joins; null for a note without one.
+  Future<SharedPdf?> _providePdf() async {
+    final bytes = _pdf;
+    final n = _note;
+    if (bytes == null || n.pdfName == null) return null;
+    final table = n.pdfs;
+    if (table != null) {
+      if (table.files.length != 1 + _morePdfs.length) return null;
+      final files = [
+        for (var i = 0; i < table.files.length; i++)
+          SharedPdf(table.files[i].name, table.files[i].sha256, table.files[i].pages, i == 0 ? bytes : _morePdfs[i - 1]),
+      ];
+      return SharedPdf(files.first.name, files.first.sha256, files.first.pages, files.first.bytes, more: files.skip(1).toList(), layout: table.layout);
+    }
+    return SharedPdf(n.pdfName!, n.pdfSha256 ?? '', n.pdfPageCount ?? 0, bytes);
+  }
+
+  /// A guest put another PDF (or several, with their table) in place of the note's: the files are kept in the note file.
+  Future<void> _replacePdf(SharedPdf pdf) async {
+    if (_closed) return;
+    final all = [pdf, ...pdf.more];
+    final table = pdf.isTable ? pdf.table([for (var i = 0; i < all.length; i++) '']) : null;
+    if (pdf.isTable && table == null) return;
+    _note
+      ..pdfs = table
+      ..pdfName = pdf.name
+      ..pdfSha256 = pdf.sha256
+      ..pdfPageCount = table?.pageCount ?? pdf.pages;
+    _pdf = pdf.bytes;
+    _morePdfs = [for (final m in pdf.more) m.bytes];
+    _dirty();
+  }
+
+  /// A guest gave the note's PDFs another order of pages (the files are the same).
+  Future<void> _relayoutPdf(PdfLayoutChange change) async {
+    final table = _note.pdfs;
+    if (_closed || table == null || !change.fits(table)) return;
+    _note
+      ..pdfs = table.withLayout(change.layout)
+      ..pdfPageCount = change.layout.length;
+    _dirty();
+  }
+
+  /// A guest moved, added or deleted pages of the PDF. The worker has no PDF editor (that is a native library of the app): the files are never
+  /// changed, the note becomes a table of the same file with the new order of pages (a new page is a blank one), which is what a note with several
+  /// PDFs is, and what the app shows the same.
+  Future<void> _arrangePdf(PageArrangement arrangement) async {
+    final n = _note;
+    if (_closed || _pdf == null || n.pdfName == null || (n.pdfPageCount ?? 0) != arrangement.from) return;
+    final table = n.pdfs ??
+        NotePdfs.inOrder([NotePdf(name: n.pdfName!, path: '', sha256: n.pdfSha256 ?? '', pages: arrangement.from)]);
+    if (table.layout.length != arrangement.from) return;
+    n
+      ..pdfs = table.withLayout([for (final i in arrangement.order) i == null ? const PdfPageRef.blank() : table.layout[i]])
+      ..pdfPageCount = arrangement.order.length;
+    _dirty();
   }
 
   /// The server says a guest [peer] connected (and is signed in).
@@ -248,8 +319,8 @@ class HostRoom {
           _note,
           createdAt: p?.createdAt ?? now,
           updatedAt: now,
-          pdf: p?.pdf,
-          morePdfs: p?.morePdfs ?? const [],
+          pdf: _pdf,
+          morePdfs: _morePdfs,
           themeImage: p?.themeImage,
           themeExtension: p?.themeExtension ?? 'png',
           images: {for (final e in _images.entries) e.key: e.value.bytes},

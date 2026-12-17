@@ -221,6 +221,7 @@ async fn info_reports_version_and_registration() {
     assert_eq!(j["edit_format_version"], 1);
     assert_eq!(j["version"], env!("CARGO_PKG_VERSION"));
     assert!(j["features"].as_array().expect("features").len() >= 3);
+    assert!(j["features"].as_array().expect("features").iter().any(|f| f == "password_change"));
 }
 
 #[tokio::test]
@@ -239,6 +240,7 @@ async fn every_protected_endpoint_refuses_no_token_and_malformed_tokens() {
         ("POST", "/api/auth/logout".into(), vec![]),
         ("GET", "/api/keybag".into(), vec![]),
         ("PUT", "/api/keybag".into(), b"{}".to_vec()),
+        ("POST", "/api/account/password".into(), b"{}".to_vec()),
         ("GET", "/api/devices".into(), vec![]),
         ("DELETE", format!("/api/devices/{id}"), vec![]),
     ];

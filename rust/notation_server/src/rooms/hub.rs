@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::ids::AccountId;
+use crate::revocation::Watch;
 
 /// What the others of a `/sync` room are told when a proven device's connection closes.
 pub const LEFT: &str = r#"{"s":"left"}"#;
@@ -262,6 +263,7 @@ impl AccountSockets {
         Ok(SocketPermit {
             sockets: Arc::clone(self),
             account: account.as_uuid(),
+            watch: None,
         })
     }
 
@@ -274,6 +276,24 @@ impl AccountSockets {
 pub struct SocketPermit {
     sockets: Arc<AccountSockets>,
     account: Uuid,
+    watch: Option<Watch>,
+}
+
+impl SocketPermit {
+    /// The same permit that also notices when its account or device is revoked.
+    pub fn watching(mut self, watch: Watch) -> Self {
+        self.watch = Some(watch);
+        self
+    }
+
+    /// Completes when the account was disabled or deleted or the device was revoked; never for a
+    /// permit without a watch.
+    pub async fn revoked(&mut self) {
+        match self.watch.as_mut() {
+            Some(w) => w.fired().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 impl Drop for SocketPermit {

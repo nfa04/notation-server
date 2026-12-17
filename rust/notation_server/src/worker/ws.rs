@@ -13,12 +13,14 @@ use tokio::time::{MissedTickBehavior, interval, timeout};
 use super::host::{PeerOut, PeerSession};
 use crate::rooms::Limits;
 use crate::rooms::hub::SocketPermit;
-use crate::rooms::ws::{CLOSE_GOING_AWAY, CLOSE_POLICY, CLOSE_TRY_AGAIN, FrameGate, close, send};
+use crate::rooms::ws::{
+    CLOSE_GOING_AWAY, CLOSE_POLICY, CLOSE_TRY_AGAIN, FrameGate, REVOKED, close, send,
+};
 
 pub async fn run_peer(
     mut socket: WebSocket,
     mut session: PeerSession,
-    _permit: SocketPermit,
+    mut permit: SocketPermit,
     limits: Limits,
 ) {
     let start = Instant::now();
@@ -30,6 +32,10 @@ pub async fn run_peer(
     beat.tick().await;
     loop {
         tokio::select! {
+            () = permit.revoked() => {
+                close(&mut socket, CLOSE_POLICY, REVOKED, &limits).await;
+                break;
+            }
             incoming = socket.recv() => {
                 let Some(Ok(msg)) = incoming else { break };
                 let now = Instant::now();

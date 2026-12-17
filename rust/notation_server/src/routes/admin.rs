@@ -104,6 +104,9 @@ async fn patch_user(
     if !admin::change_account(&state.db, Some(me.account.id), id, patch).await? {
         return Err(ApiError::NotFound);
     }
+    if req.disabled == Some(true) {
+        state.revocations.account(id);
+    }
     Ok(Json(user_detail(&state, id).await?))
 }
 
@@ -124,6 +127,7 @@ async fn revoke_device(
     )
     .await?;
     tx.commit().await?;
+    state.revocations.device(device_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -142,6 +146,7 @@ async fn delete_user(
         q.get("confirm").map(String::as_str),
     )
     .await?;
+    state.revocations.account(id);
     Ok(Json(
         json!({ "deleted": true, "files_removed": done.files_removed }),
     ))

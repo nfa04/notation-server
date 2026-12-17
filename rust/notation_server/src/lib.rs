@@ -14,6 +14,7 @@ pub mod fsstore;
 pub mod healthcheck;
 pub mod ids;
 pub mod ratelimit;
+pub mod revocation;
 pub mod rooms;
 pub mod routes;
 pub mod settings;

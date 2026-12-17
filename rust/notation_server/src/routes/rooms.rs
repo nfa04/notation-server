@@ -25,7 +25,7 @@ use crate::app::AppState;
 use crate::auth::{Authorized, Mode, authorize_token};
 use crate::blind::ws::run_blind_peer;
 use crate::error::ApiError;
-use crate::ids::{AccountId, StorePath};
+use crate::ids::{AccountId, DeviceId, StorePath};
 use crate::rooms::valid_room;
 use crate::rooms::ws::{Kind, open};
 use crate::routes::shares;
@@ -90,6 +90,7 @@ async fn connect(
         ws,
         &room,
         who.account.id,
+        state.revocations.watch(who.account.id, who.device_id),
         protocol,
     ))
 }
@@ -153,6 +154,7 @@ fn secret_of(state: &AppState, account: AccountId, path: &StorePath) -> Result<[
 
 struct RoomTarget {
     caller: AccountId,
+    device: DeviceId,
     owner: AccountId,
     owner_username: String,
     path: StorePath,
@@ -167,6 +169,7 @@ async fn join_transparent_room(
 ) -> Result<Response, ApiError> {
     let RoomTarget {
         caller,
+        device,
         owner,
         owner_username,
         path,
@@ -201,6 +204,7 @@ async fn join_transparent_room(
         retry_after_secs: 5,
     };
     let permit = state.rooms.sockets.acquire(caller).map_err(|_| busy())?;
+    let permit = permit.watching(state.revocations.watch(caller, device));
     let request = JoinRequest {
         account: owner,
         path,
@@ -227,6 +231,7 @@ fn join_blind_room(
     ws: WebSocketUpgrade,
     protocol: Option<String>,
     caller: AccountId,
+    device: DeviceId,
     owner: AccountId,
     path: StorePath,
 ) -> Result<Response, ApiError> {
@@ -235,6 +240,7 @@ fn join_blind_room(
         retry_after_secs: 5,
     };
     let permit = state.rooms.sockets.acquire(caller).map_err(|_| busy())?;
+    let permit = permit.watching(state.revocations.watch(caller, device));
     let max = usize::try_from(state.blind_rooms.max_file_bytes())
         .unwrap_or(usize::MAX)
         .saturating_add(crate::blind::codec::MAX_HEADER_BYTES);
@@ -270,6 +276,7 @@ async fn room(
         protocol,
         RoomTarget {
             caller: who.account.id,
+            device: who.device_id,
             owner: who.account.id,
             owner_username: who.account.username,
             path,
@@ -303,6 +310,7 @@ async fn shared_room(
         protocol,
         RoomTarget {
             caller: who.account.id,
+            device: who.device_id,
             owner: r.owner,
             owner_username: r.owner_username,
             path,
@@ -327,7 +335,15 @@ async fn blind_room(
     let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
     let who = authorize_token(&state, &token).await?;
     let path = StorePath::parse(&raw).map_err(|_| ApiError::BadRequest("bad_path"))?;
-    join_blind_room(state, ws, protocol, who.account.id, who.account.id, path)
+    join_blind_room(
+        state,
+        ws,
+        protocol,
+        who.account.id,
+        who.device_id,
+        who.account.id,
+        path,
+    )
 }
 
 /// `GET /api/shared-blind-room/{id}/{path}` (WebSocket): the blind-mode sequencing relay for a
@@ -346,7 +362,15 @@ async fn shared_blind_room(
     let r = shares::resolve(&state, &who, &id).await?;
     r.writable()?;
     let path = r.file(&raw)?;
-    join_blind_room(state, ws, protocol, who.account.id, r.owner, path)
+    join_blind_room(
+        state,
+        ws,
+        protocol,
+        who.account.id,
+        who.device_id,
+        r.owner,
+        path,
+    )
 }
 
 /// A note id or any other id the worker takes: `[A-Za-z0-9._:-]{1,128}`.

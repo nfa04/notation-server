@@ -33,6 +33,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/keybag", get(get_keybag).put(put_keybag))
+        .route("/account/password", post(change_password))
         .route("/account/share-key", get(get_share_key).put(put_share_key))
         .route("/devices", get(list_devices))
         .route("/devices/{id}", delete(revoke_device))
@@ -231,6 +232,7 @@ async fn logout(State(state): State<AppState>, auth: Authorized) -> Result<Statu
         auth.device_id.as_uuid(),
     )
     .await?;
+    state.revocations.device(auth.device_id.as_uuid());
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -274,6 +276,7 @@ async fn revoke_device(
 ) -> Result<StatusCode, ApiError> {
     let mut conn = state.db.acquire().await?;
     if revoke(&mut conn, auth.account.id.as_uuid(), id).await? {
+        state.revocations.device(id);
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound)
@@ -360,4 +363,87 @@ async fn put_share_key(
         .execute(&state.db)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct ChangePassword {
+    old_auth_key: String,
+    new_auth_key: String,
+    /// The keybag wrapped again under the new password (opaque to the server).
+    keybag: String,
+    /// When given, the change is refused (412) unless this is still the stored keybag version.
+    base_version: Option<i64>,
+    /// Revoke every other device of the account and close their sockets (default: yes).
+    #[serde(default = "default_true")]
+    revoke_other_devices: bool,
+}
+
+/// `POST /api/account/password`: proves the old auth key, then swaps the auth key hash (under a new
+/// salt) and the keybag in one transaction. Rate limited like login. The calling device stays
+/// signed in; the others are revoked unless `revoke_other_devices` is false.
+async fn change_password(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    auth: Authorized,
+    Json(req): Json<ChangePassword>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    limit(&state, &ip, &auth.account.username)?;
+    let old = AuthKey::parse(&req.old_auth_key).ok_or(ApiError::BadRequest("bad_auth_key"))?;
+    let new = AuthKey::parse(&req.new_auth_key).ok_or(ApiError::BadRequest("bad_auth_key"))?;
+    let keybag = decode_keybag(&req.keybag)?;
+    let account = auth.account.id.as_uuid();
+
+    let mut tx = state.db.begin().await?;
+    let row: Option<(Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT auth_salt, auth_hash FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(account)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (salt, hash) = row.ok_or(ApiError::Unauthorized)?;
+    if !old.verify(&salt, &hash) {
+        return Err(ApiError::InvalidCredentials);
+    }
+    let new_salt = crate::ids::random_bytes::<16>()?;
+    let new_hash = new.hash_with(&new_salt)?;
+    sqlx::query("UPDATE accounts SET auth_salt = $2, auth_hash = $3 WHERE id = $1")
+        .bind(account)
+        .bind(new_salt.as_slice())
+        .bind(new_hash)
+        .execute(&mut *tx)
+        .await?;
+    let version: Option<(i64,)> = sqlx::query_as(
+        "UPDATE keybags SET bytes = $2, version = version + 1 \
+         WHERE account_id = $1 AND ($3::bigint IS NULL OR version = $3) RETURNING version",
+    )
+    .bind(account)
+    .bind(keybag)
+    .bind(req.base_version)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (version,) = version.ok_or(ApiError::PreconditionFailed)?;
+    let revoked: Vec<(Uuid,)> = if req.revoke_other_devices {
+        sqlx::query_as(
+            "UPDATE devices SET revoked_at = $3 \
+             WHERE account_id = $1 AND id <> $2 AND revoked_at IS NULL RETURNING id",
+        )
+        .bind(account)
+        .bind(auth.device_id.as_uuid())
+        .bind(unix_now())
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
+    tx.commit().await?;
+    for (device,) in &revoked {
+        state.revocations.device(*device);
+    }
+    Ok(Json(serde_json::json!({
+        "version": version,
+        "revoked_devices": revoked.len(),
+    })))
 }

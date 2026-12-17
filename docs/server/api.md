@@ -32,7 +32,7 @@ revoked.
 ### `GET /api/info`
 ```json
 {"name": "notation-server", "version": "0.0.1", "edit_format_version": 1,
- "features": ["accounts", "invites", "devices", "keybag", "store", "sync_rooms", "live_rooms", "blind_rooms", "sealed_shares", "shared_rooms"],
+ "features": ["accounts", "invites", "devices", "keybag", "store", "sync_rooms", "live_rooms", "blind_rooms", "sealed_shares", "shared_rooms", "password_change"],
  "registration": "invite", "max_file_bytes": 67108864}
 ```
 
@@ -67,6 +67,19 @@ Revokes the calling device's token. 204.
 `{"keybag": "<base64>", "base_version": 1}` and answers `{"version": 2}`; 412 when
 `base_version` is no longer the stored version (someone else changed it). Registration stores
 version 1; an account made by `admin create --auth-key-stdin` starts with an empty keybag at version 0.
+
+### `POST /api/account/password`
+Changes the password. Body: `{"old_auth_key": "<base64url 32 bytes>", "new_auth_key": "<base64url 32
+bytes>", "keybag": "<base64, at most 64 KiB>", "base_version": 1, "revoke_other_devices": true}`.
+The keys are the Argon2id-derived auth keys the client sends at login; `keybag` is the keybag wrapped
+again under the new password (opaque to the server, blind accounts included). The server checks
+`old_auth_key` the way login does (401 `invalid_credentials` when wrong), then replaces the auth key
+hash (under a new salt) and the keybag (version + 1) in one transaction. `base_version` is optional:
+when given and no longer the stored keybag version, the answer is 412 and nothing changes.
+`revoke_other_devices` defaults to true: every other device token of the account is revoked and
+their open WebSockets close at once; the calling device stays signed in. Rate limited like login
+(429). Answers `{"version": 2, "revoked_devices": 1}`. Advertised as `"password_change"` in
+`/api/info` features.
 
 ### `GET /api/account/share-key`, `PUT /api/account/share-key`
 `GET` answers `{"share_public_key": "<32-byte X25519 public key>"}` or 404 if none is set yet.
@@ -222,6 +235,12 @@ revoked token, a disabled account or a token that does not exist is 401; a token
 works for any room (the token says "member of this server"; the room's secret is the key below).
 Anything that is not a WebSocket upgrade, or has a room name that is not 32 lowercase hex digits,
 is 404.
+
+**Revocation.** An open WebSocket (sync, live, transparent and blind rooms, shared rooms) is closed
+with code 1008 and reason `revoked` as soon as its device is revoked (logout, `DELETE /api/devices/{id}`,
+the admin API, a password change that revokes other devices) or its account is disabled or deleted
+through the admin API. Changes made with the `admin` command line run in another process and are
+refused at the next connect only.
 
 ### `GET /api/sync/{room}` (WebSocket)
 

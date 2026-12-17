@@ -532,3 +532,192 @@ async fn transparent_fallback_routes_to_blind_room_and_notifies_admin() {
     assert_eq!(close_code(&mut bad).await, 1008);
     assert!(WAIT > Duration::ZERO);
 }
+
+// ---- revocation closes open sockets ------------------------------------------------------------
+
+async fn http_json(app: &App, method: &str, uri: &str, token: &str, body: &Value) -> Reply {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let resp = app.router.clone().oneshot(req).await.expect("response");
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body")
+        .to_vec();
+    Reply { status, body }
+}
+
+fn key_b64(n: u8) -> String {
+    URL_SAFE_NO_PAD.encode([n; 32])
+}
+
+async fn login(app: &App, k: u8) -> axum::response::Response {
+    let body = json!({"username": "alice", "auth_key": key_b64(k)});
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/login")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    app.router.clone().oneshot(req).await.expect("response")
+}
+
+#[tokio::test]
+async fn logout_and_device_revocation_close_that_devices_socket_only() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
+    let tok_b = another_device(&app, id).await;
+    let path = "/api/blind-room/blind/rev1";
+    let (mut a, _, _) = join_blind(&app, path, &tok_a, "p1", 0).await;
+    let (mut b, _, _) = join_blind(&app, path, &tok_b, "p2", 0).await;
+
+    // the first device signs out: its socket closes, the other stays open
+    let r = http(&app, "POST", "/api/auth/logout", Some(&tok_a), b"").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(close_code(&mut a).await, 1008);
+    send_f(&mut b, json!({"t": "op", "client_seq": 1}), b"still-here").await;
+    let (ack, _) = recv_f(&mut b).await;
+    assert_eq!(ack["t"], "ack");
+}
+
+#[tokio::test]
+async fn disabling_or_deleting_an_account_closes_all_its_sockets() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let (_, boss) = account(&app, "boss", Mode::Blind, true).await;
+    let (bob, bob_a) = account(&app, "bobby", Mode::Blind, false).await;
+    let bob_b = another_device(&app, bob).await;
+    let (carol, carol_a) = account(&app, "carolyn", Mode::Blind, false).await;
+    let path = "/api/blind-room/blind/rev2";
+    let (mut a, _, _) = join_blind(&app, path, &bob_a, "p1", 0).await;
+    let (mut b, _, _) = join_blind(&app, path, &bob_b, "p2", 0).await;
+    let (mut c, _, _) = join_blind(&app, path, &carol_a, "p3", 0).await;
+
+    let uri = format!("/api/admin/users/{}", bob.as_uuid());
+    let r = http_json(&app, "PATCH", &uri, &boss, &json!({"disabled": true})).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(close_code(&mut a).await, 1008);
+    assert_eq!(close_code(&mut b).await, 1008);
+    // another account's socket is untouched
+    send_f(&mut c, json!({"t": "op", "client_seq": 1}), b"mine").await;
+    let (ack, _) = recv_f(&mut c).await;
+    assert_eq!(ack["t"], "ack");
+
+    // deleting closes too
+    let uri = format!("/api/admin/users/{}?confirm=carolyn", carol.as_uuid());
+    let r = http(&app, "DELETE", &uri, Some(&boss), b"").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(close_code(&mut c).await, 1008);
+}
+
+#[tokio::test]
+async fn changing_the_password_replaces_key_and_keybag_and_closes_other_devices() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    // the account helper derives the key from the name length: "alice" is 5
+    let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
+    let tok_b = another_device(&app, id).await;
+    let path = "/api/blind-room/blind/rev3";
+    let (mut a, _, _) = join_blind(&app, path, &tok_a, "p1", 0).await;
+    let (mut b, _, _) = join_blind(&app, path, &tok_b, "p2", 0).await;
+    let kb = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
+    let url = "/api/account/password";
+
+    // a wrong old key changes nothing
+    let r = http_json(
+        &app,
+        "POST",
+        url,
+        &tok_a,
+        &json!({"old_auth_key": key_b64(9), "new_auth_key": key_b64(7), "keybag": kb(b"new")}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = http(&app, "GET", "/api/keybag", Some(&tok_a), b"").await;
+    assert_eq!(r.json()["keybag"], kb(b"kb"));
+
+    // a stale keybag version is refused and changes nothing
+    let r = http_json(
+        &app,
+        "POST",
+        url,
+        &tok_a,
+        &json!({
+            "old_auth_key": key_b64(5), "new_auth_key": key_b64(7),
+            "keybag": kb(b"new"), "base_version": 5
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(login(&app, 5).await.status(), StatusCode::OK);
+
+    // the real change (other devices are revoked by default)
+    let r = http_json(
+        &app,
+        "POST",
+        url,
+        &tok_a,
+        &json!({
+            "old_auth_key": key_b64(5), "new_auth_key": key_b64(7),
+            "keybag": kb(b"new"), "base_version": 1
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.json()["version"], 2);
+    assert!(r.json()["revoked_devices"].as_i64().expect("count") >= 1);
+    assert_eq!(close_code(&mut b).await, 1008);
+    assert_eq!(
+        http(&app, "GET", "/api/keybag", Some(&tok_b), b"")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    // the calling device stays signed in and its socket stays open
+    let r = http(&app, "GET", "/api/keybag", Some(&tok_a), b"").await;
+    assert_eq!(r.json()["keybag"], kb(b"new"));
+    assert_eq!(r.json()["version"], 2);
+    send_f(&mut a, json!({"t": "op", "client_seq": 1}), b"mine").await;
+    let (ack, _) = recv_f(&mut a).await;
+    assert_eq!(ack["t"], "ack");
+    // old key no longer logs in, the new one does
+    assert_eq!(login(&app, 5).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(login(&app, 7).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn password_change_can_keep_the_other_devices() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
+    let tok_b = another_device(&app, id).await;
+    let r = http_json(
+        &app,
+        "POST",
+        "/api/account/password",
+        &tok_a,
+        &json!({
+            "old_auth_key": key_b64(5), "new_auth_key": key_b64(7),
+            "keybag": URL_SAFE_NO_PAD.encode(b"new"), "revoke_other_devices": false
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["revoked_devices"], 0);
+    assert_eq!(
+        http(&app, "GET", "/api/keybag", Some(&tok_b), b"")
+            .await
+            .status,
+        StatusCode::OK
+    );
+}

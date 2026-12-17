@@ -11,6 +11,9 @@ import 'package:notation_content/collab/replica.dart';
 import 'package:notation_content/collab/session.dart';
 import 'package:notation_content/data/note_data.dart';
 import 'package:notation_content/data/note_file.dart';
+import 'package:notation_content/data/note_pdfs.dart';
+import 'package:notation_content/pdf/page_arrangement.dart';
+import 'package:notation_content/src/ui_types_pure.dart' show Size; // ignore: implementation_imports
 import 'package:notation_content/models/canvas_models.dart';
 import 'package:notation_content/src/ui_types_pure.dart' show Color, Offset; // ignore: implementation_imports
 import 'package:notation_host_worker/src/protocol.dart';
@@ -47,6 +50,7 @@ class Guest {
   final DriverJoin link;
   final Holder holder = Holder();
   late final CollabSession session;
+  Welcome? welcome;
   Guest(this.name, this.link);
 
   String draw(int page, {double y = 10}) {
@@ -72,6 +76,22 @@ Uint8List seedNote() {
   n.textBoxes[0] = [TextBoxWidgetModel(id: 'shared', position: Offset.zero, initialText: 'START ')];
   n.strokes[0] = [DrawingStroke(id: 'seed-0', color: const Color(0xFF000000), width: 3, points: [const Offset(1, 1), const Offset(5, 5)])];
   return encodeNoteFile(NoteFileParts(n, createdAt: DateTime.utc(2026, 1, 1), updatedAt: DateTime.utc(2026, 1, 2)));
+}
+
+Uint8List fakePdf(String tag) => Uint8List.fromList(utf8.encode('%PDF-1.4\n% $tag\n%%EOF\n'));
+
+/// A note file of a PDF: one file of [pages] pages, or [more] files too with a table of pages.
+Uint8List pdfNote({int pages = 3, List<(String, int)> more = const []}) {
+  final first = fakePdf('first');
+  final n = NoteData(id: 'n', title: 'Slides', pdfName: 'slides.pdf', pdfSha256: 'a' * 64, pdfPageCount: pages);
+  if (more.isNotEmpty) {
+    n.pdfs = NotePdfs.inOrder([
+      NotePdf(name: 'slides.pdf', path: '', sha256: 'a' * 64, pages: pages),
+      for (final m in more) NotePdf(name: m.$1, path: '', sha256: 'b' * 64, pages: m.$2),
+    ]);
+    n.pdfPageCount = n.pdfs!.pageCount;
+  }
+  return encodeNoteFile(NoteFileParts(n, pdf: first, morePdfs: [for (final m in more) fakePdf(m.$1)], createdAt: DateTime.utc(2026, 1, 1), updatedAt: DateTime.utc(2026, 1, 2)));
 }
 
 void main() {
@@ -114,6 +134,7 @@ void main() {
     final welcomed = Completer<Welcome>();
     g.session = await CollabSession.join(invite, g.link, name: name, userId: uidOf(guests.length + 1), onWelcome: welcomed.complete, imageSaver: g.holder.binding.saveImage);
     final w = await welcomed.future.timeout(const Duration(seconds: 10));
+    g.welcome = w;
     g.holder.note
       ..title = w.note.title
       ..strokes = w.note.strokes
@@ -425,6 +446,119 @@ void main() {
     driver.send({'t': 'peer_joined', 'room': 'room1', 'peer': 'second'});
     final m = await driver.next((m) => m.type == 'close_peer' && m.str('peer') == 'second');
     expect(m.str('reason'), contains('full'));
+  });
+
+  group('PDF notes', () {
+    Future<void> openPdf(Uint8List bytes) async {
+      noteFile('alice/slides.notation').writeAsBytesSync(bytes);
+      final answer = await driver.open('room1', 'alice/slides.notation', invite.secret);
+      expect(answer.type, 'room_opened', reason: '${answer.header}');
+    }
+
+    ParsedNoteFile written() => decodeNoteFile(noteFile('alice/slides.notation').readAsBytesSync());
+
+    test('a guest who joins gets the PDF of the note from its file', () async {
+      await openPdf(pdfNote());
+      final ben = await join('Ben');
+      final pdf = ben.welcome!.pdf!;
+      expect(pdf.name, 'slides.pdf');
+      expect(pdf.pages, 3);
+      expect(pdf.bytes, fakePdf('first'));
+      expect(pdf.isTable, isFalse);
+    });
+
+    test('a note without a PDF sends none', () async {
+      await openSeminar();
+      final ben = await join('Ben');
+      expect(ben.welcome!.pdf, isNull);
+    });
+
+    test('a note with several PDFs sends every file with the table of pages', () async {
+      await openPdf(pdfNote(more: [('b.pdf', 2)]));
+      final ben = await join('Ben');
+      final pdf = ben.welcome!.pdf!;
+      expect(pdf.isTable, isTrue);
+      expect(pdf.notePages, 5);
+      expect(pdf.more.single.name, 'b.pdf');
+      expect(pdf.more.single.bytes, fakePdf('b.pdf'));
+    });
+
+    test('a PDF a guest puts in its place is kept in the file and goes to the next guest', () async {
+      await openPdf(pdfNote());
+      final ben = await join('Ben');
+      await settled(1);
+      final fresh = fakePdf('fresh');
+      ben.session.announcePdf(SharedPdf('new.pdf', 'c' * 64, 7, fresh));
+      final room = driver.worker.room('room1')!;
+      await waitUntil(() => room.note.pdfName == 'new.pdf', 'the PDF was taken');
+      await room.flush();
+      final back = written();
+      expect(back.pdf, fresh);
+      expect(back.note.pdfName, 'new.pdf');
+      expect(back.note.pdfPageCount, 7);
+      final cy = await join('Cy');
+      expect(cy.welcome!.pdf!.bytes, fresh);
+      expect(cy.welcome!.pdf!.pages, 7);
+    });
+
+    test('a guest rearranging the pages of several PDFs and a change of their order are written', () async {
+      await openPdf(pdfNote(more: [('b.pdf', 2)]));
+      final ben = await join('Ben');
+      await settled(1);
+      final room = driver.worker.room('room1')!;
+      ben.session.announceLayout(PdfLayoutChange([for (var i = 4; i >= 0; i--) i < 3 ? PdfPageRef(0, i) : PdfPageRef(1, i - 3)], [3, 2]));
+      await waitUntil(() => room.note.pdfs!.layout.first == const PdfPageRef(1, 1), 'the order was taken');
+      // a change for other files than the note has is ignored
+      ben.session.announceLayout(PdfLayoutChange([const PdfPageRef(0, 0)], [1]));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(room.note.pdfs!.layout.length, 5);
+      await room.flush();
+      final back = written();
+      expect(back.note.pdfs!.layout.first, const PdfPageRef(1, 1));
+      expect(back.note.pdfPageCount, 5);
+      expect(back.morePdfs.single, fakePdf('b.pdf'));
+    });
+
+    test('arranged pages of a single PDF are kept as a table of the same file', () async {
+      await openPdf(pdfNote());
+      final ben = await join('Ben');
+      await settled(1);
+      final room = driver.worker.room('room1')!;
+      // the first page last, a new blank page in the middle, the second page gone
+      ben.session.announcePages(PageArrangement([2, null, 0], 3, const Size(595, 842)));
+      await waitUntil(() => room.note.pdfs != null, 'the pages were arranged');
+      await room.flush();
+      final back = written();
+      expect(back.note.pdfs!.layout, [const PdfPageRef(0, 2), const PdfPageRef.blank(), const PdfPageRef(0, 0)]);
+      expect(back.note.pdfPageCount, 3);
+      expect(back.pdf, fakePdf('first'), reason: 'the file itself is never changed');
+      final cy = await join('Cy');
+      expect(cy.welcome!.pdf!.notePages, 3);
+    });
+
+    test('an arrangement for another number of pages is ignored', () async {
+      await openPdf(pdfNote());
+      final ben = await join('Ben');
+      await settled(1);
+      final room = driver.worker.room('room1')!;
+      ben.session.announcePages(PageArrangement([0, 1], 9, const Size(595, 842)));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(room.note.pdfs, isNull);
+      expect(room.note.pdfPageCount, 3);
+    });
+
+    test('a note with a PDF keeps it when only strokes change', () async {
+      await openPdf(pdfNote());
+      final ben = await join('Ben');
+      await settled(1);
+      final id = ben.draw(0);
+      final room = driver.worker.room('room1')!;
+      await waitUntil(() => room.note.strokes[0]?.length == 1, 'the stroke arrived');
+      await room.flush();
+      final back = written();
+      expect(back.pdf, fakePdf('first'));
+      expect(back.note.strokes[0]!.single.id, id);
+    });
   });
 
   test('JSON headers: the secret is read as unpadded or padded base64url alike', () {

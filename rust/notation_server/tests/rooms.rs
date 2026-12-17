@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -19,8 +19,9 @@ use common::{
 };
 use futures_util::SinkExt;
 use notation_server::app::AppState;
-use notation_server::ids::AccountId;
+use notation_server::ids::{AccountId, DeviceId};
 use notation_server::rooms::ws::{Kind, open as admit};
+use notation_server::revocation::Revocations;
 use notation_server::rooms::{Limits, Rooms};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -34,13 +35,31 @@ fn account_of(headers: &HeaderMap) -> AccountId {
     AccountId::from_uuid(uuid::Uuid::from_u128(n))
 }
 
+/// The revocations the test routes watch (tests fire them by account or device number).
+fn revocations() -> &'static Revocations {
+    static R: OnceLock<Revocations> = OnceLock::new();
+    R.get_or_init(Revocations::new)
+}
+
+/// The device of a request is named in the `x-device` header (a number; 1 when absent).
+fn device_of(headers: &HeaderMap) -> DeviceId {
+    let n = headers
+        .get("x-device")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u128>().ok())
+        .unwrap_or(1);
+    DeviceId::from_uuid(uuid::Uuid::from_u128(n))
+}
+
 async fn sync_route(
     State(rooms): State<Arc<Rooms>>,
     Path(room): Path<String>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    admit(&rooms, Kind::Sync, ws, &room, account_of(&headers), None)
+    let account = account_of(&headers);
+    let watch = revocations().watch(account, device_of(&headers));
+    admit(&rooms, Kind::Sync, ws, &room, account, watch, None)
 }
 
 async fn live_route(
@@ -49,7 +68,9 @@ async fn live_route(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    admit(&rooms, Kind::Live, ws, &room, account_of(&headers), None)
+    let account = account_of(&headers);
+    let watch = revocations().watch(account, device_of(&headers));
+    admit(&rooms, Kind::Live, ws, &room, account, watch, None)
 }
 
 fn bare(rooms: &Arc<Rooms>) -> Router {
@@ -387,6 +408,40 @@ async fn live_rooms_relay_and_answer_ping() {
     send_text(&mut b, "ping").await;
     assert_eq!(next_text(&mut b).await.as_deref(), Some("pong"));
     assert_eq!(text_within(&mut a, Duration::from_millis(200)).await, None);
+}
+
+#[tokio::test]
+async fn a_revoked_account_or_device_is_closed_at_once_and_others_stay() {
+    let rooms = rooms_with(|_| {});
+    let router = bare(&rooms);
+    let connect = |account: &'static str, device: &'static str| {
+        let headers = [("x-account", account), ("x-device", device)];
+        let router = router.clone();
+        async move {
+            open(&router, &format!("/live/{ROOM}"), &headers, &[])
+                .await
+                .expect("upgrade")
+                .0
+        }
+    };
+    // account 41 has devices 411 and 412; account 42 has device 421.
+    let mut d1 = connect("41", "411").await;
+    let mut d2 = connect("41", "412").await;
+    let mut other = connect("42", "421").await;
+
+    revocations().device(uuid::Uuid::from_u128(411));
+    assert_eq!(close_code(&mut d1).await, 1008);
+    send_text(&mut d2, "ping").await;
+    assert_eq!(next_text(&mut d2).await.as_deref(), Some("pong"));
+    send_text(&mut other, "ping").await;
+    assert_eq!(next_text(&mut other).await.as_deref(), Some("pong"));
+
+    revocations().account(uuid::Uuid::from_u128(41));
+    assert_eq!(close_code(&mut d2).await, 1008);
+    send_text(&mut other, "ping").await;
+    assert_eq!(next_text(&mut other).await.as_deref(), Some("pong"));
+    let account = AccountId::from_uuid(uuid::Uuid::from_u128(41));
+    assert!(eventually(|| rooms.sockets.count(account) == 0).await);
 }
 
 #[tokio::test]

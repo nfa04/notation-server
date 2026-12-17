@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use super::hub::{Member, SocketPermit, Waiting};
+use crate::revocation::Watch;
 use super::proof;
 use super::{Limits, Rooms};
 use crate::error::ApiError;
@@ -29,6 +30,8 @@ pub const MAX_FRAMES_PER_SECOND: u32 = 60;
 const LIBRARY_MESSAGE_LIMIT: usize = 4 * MAX_FRAME_BYTES;
 
 pub const CLOSE_POLICY: u16 = 1008;
+/// The close reason when the account was disabled or deleted or the device was revoked.
+pub const REVOKED: &str = "revoked";
 pub const CLOSE_GOING_AWAY: u16 = 1001;
 pub const CLOSE_TRY_AGAIN: u16 = 1013;
 pub const CLOSE_INTERNAL: u16 = 1011;
@@ -111,6 +114,7 @@ pub fn open(
     ws: WebSocketUpgrade,
     room: &str,
     account: AccountId,
+    watch: Watch,
     protocol: Option<String>,
 ) -> Response {
     let busy = || {
@@ -122,6 +126,7 @@ pub fn open(
     let Ok(permit) = rooms.sockets.acquire(account) else {
         return busy();
     };
+    let permit = permit.watching(watch);
     let ws = ws
         .max_message_size(LIBRARY_MESSAGE_LIMIT)
         .max_frame_size(LIBRARY_MESSAGE_LIMIT);
@@ -148,20 +153,20 @@ pub fn open(
     }
 }
 
-async fn run_live(socket: WebSocket, member: Member, _permit: SocketPermit, limits: Limits) {
+async fn run_live(socket: WebSocket, member: Member, permit: SocketPermit, limits: Limits) {
     let now = Instant::now();
     let session = Session {
         gate: FrameGate::new(now),
         last_heard: now,
     };
-    relay_loop(socket, member, session, limits.live_idle, false, &limits).await;
+    relay_loop(socket, member, session, permit, limits.live_idle, false, &limits).await;
 }
 
 async fn run_sync(
     mut socket: WebSocket,
     waiting: Waiting,
     room: String,
-    _permit: SocketPermit,
+    permit: SocketPermit,
     limits: Limits,
 ) {
     let Some(nonce) = proof::new_nonce() else {
@@ -208,7 +213,7 @@ async fn run_sync(
         gate,
         last_heard: Instant::now(),
     };
-    relay_loop(socket, member, session, limits.sync_idle, true, &limits).await;
+    relay_loop(socket, member, session, permit, limits.sync_idle, true, &limits).await;
 }
 
 /// The state that carries over from the proof to the relaying.
@@ -223,6 +228,7 @@ async fn relay_loop(
     mut socket: WebSocket,
     mut member: Member,
     mut session: Session,
+    mut permit: SocketPermit,
     idle: Duration,
     text_only: bool,
     limits: &Limits,
@@ -274,6 +280,10 @@ async fn relay_loop(
             }
             () = kick.cancelled() => {
                 close(&mut socket, CLOSE_TRY_AGAIN, "too slow", limits).await;
+                break;
+            }
+            () = permit.revoked() => {
+                close(&mut socket, CLOSE_POLICY, REVOKED, limits).await;
                 break;
             }
             _ = beat.tick() => {

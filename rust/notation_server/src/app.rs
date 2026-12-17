@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use crate::blind::BlindRooms;
 use crate::config::Config;
 use crate::ratelimit::RateLimiter;
+use crate::revocation::Revocations;
 use crate::rooms::{Limits, Rooms};
 use crate::routes;
 use crate::settings::{Settings, SettingsCell};
@@ -39,6 +40,8 @@ pub struct AppState {
     pub server_secret: Option<Arc<ServerSecret>>,
     /// Runtime settings (registration, default quota); `load_settings` reads the stored ones.
     pub settings: Arc<SettingsCell>,
+    /// Closes open WebSockets of accounts and devices that were just revoked.
+    pub revocations: Arc<Revocations>,
     /// When this process started (for the admin stats).
     pub started: Instant,
 }
@@ -65,6 +68,7 @@ impl AppState {
             blind_fallback: Arc::new(Mutex::new(None)),
             server_secret: None,
             settings: Arc::new(SettingsCell::new(Settings::defaults(&cfg))),
+            revocations: Arc::new(Revocations::new()),
             started: Instant::now(),
             ip_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_ip_per_min)),
             account_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_account_per_min)),
