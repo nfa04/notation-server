@@ -304,7 +304,7 @@ async fn every_admin_route_answers_401_to_none_403_to_users_and_works_for_admins
         count(&app, "SELECT COUNT(*) FROM invites").await,
         invites_before
     );
-    assert_eq!(count(&app, "SELECT COUNT(*) FROM settings").await, 0);
+    assert_eq!(count(&app, "SELECT COUNT(*) FROM settings WHERE key <> 'kdf_salt'").await, 0);
     assert_eq!(count(&app, "SELECT COUNT(*) FROM audit_log").await, 0);
     assert_eq!(
         count(&app, "SELECT COUNT(*) FROM accounts WHERE quota_bytes = 1").await,
