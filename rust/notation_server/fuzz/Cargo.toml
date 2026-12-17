@@ -1,0 +1,34 @@
+[package]
+name = "notation-server-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+notation_server = { path = ".." }
+
+[[bin]]
+name = "store_path"
+path = "fuzz_targets/store_path.rs"
+doc = false
+
+[[bin]]
+name = "blind_frame"
+path = "fuzz_targets/blind_frame.rs"
+doc = false
+
+[[bin]]
+name = "worker_frame"
+path = "fuzz_targets/worker_frame.rs"
+doc = false
+
+[[bin]]
+name = "keybag_and_auth"
+path = "fuzz_targets/keybag_and_auth.rs"
+doc = false

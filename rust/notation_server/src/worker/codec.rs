@@ -134,7 +134,8 @@ pub async fn read_message<R: AsyncRead + Unpin>(
     })
 }
 
-fn parse_payload(payload: &[u8]) -> Option<Message> {
+/// Parses the payload portion of one host-worker frame (`header_len || header || body`).
+pub fn parse_payload(payload: &[u8]) -> Option<Message> {
     let (len, rest) = payload.split_first_chunk::<4>()?;
     let header_len = u32::from_be_bytes(*len) as usize;
     if header_len > MAX_HEADER_BYTES || header_len > rest.len() {

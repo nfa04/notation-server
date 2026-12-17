@@ -9,6 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::error::ApiError;
 
@@ -152,6 +153,12 @@ impl<K> Token<K> {
         let mut h = Sha256::new();
         h.update(self.text.as_bytes());
         TokenHash(h.finalize().into())
+    }
+}
+
+impl<K> Drop for Token<K> {
+    fn drop(&mut self) {
+        self.text.zeroize();
     }
 }
 

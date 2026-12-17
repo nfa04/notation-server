@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sqlx::PgConnection;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::app::AppState;
 use crate::db::unix_now;
@@ -50,6 +51,12 @@ impl Mode {
 
 /// The key the client derives from the password (32 bytes, URL-safe base64 without padding on the wire).
 pub struct AuthKey([u8; 32]);
+
+impl Drop for AuthKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl AuthKey {
     pub fn parse(s: &str) -> Option<Self> {

@@ -46,7 +46,7 @@ fn limit(state: &AppState, ip: &str, username: &str) -> Result<(), ApiError> {
         .map_err(|retry_after_secs| ApiError::RateLimited { retry_after_secs })
 }
 
-fn decode_keybag(s: &str) -> Result<Vec<u8>, ApiError> {
+pub fn decode_keybag(s: &str) -> Result<Vec<u8>, ApiError> {
     let raw = URL_SAFE_NO_PAD
         .decode(s)
         .map_err(|_| ApiError::BadRequest("bad_keybag"))?;
@@ -56,7 +56,8 @@ fn decode_keybag(s: &str) -> Result<Vec<u8>, ApiError> {
     Ok(raw)
 }
 
-pub(crate) fn decode_share_public_key(s: &str) -> Result<Vec<u8>, ApiError> {
+/// Validates and decodes a URL-safe base64 X25519 share public key (must be 32 bytes).
+pub fn decode_share_public_key(s: &str) -> Result<Vec<u8>, ApiError> {
     let raw = URL_SAFE_NO_PAD
         .decode(s)
         .map_err(|_| ApiError::BadRequest("bad_share_key"))?;

@@ -33,6 +33,7 @@ tower-http = { version = "0.7", default-features = false, features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
 
 [dev-dependencies]
 futures-util = { version = "0.3", features = ["sink"] }

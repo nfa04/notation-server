@@ -34,9 +34,9 @@ docker compose ps          # postgres and notation-server say "healthy"
 curl https://your.domain/api/info
 ```
 
-The image is `ghcr.io/nfa04/notation-server` (`NOTATION_TAG` in `.env`: `latest`, or the commit id
-of a build). `docker compose build` builds it from this checkout instead. The database schema is
-created and migrated by the server at every start.
+The image is `ghcr.io/nfa04/notation-server` (`linux/amd64` and `linux/arm64`; `NOTATION_TAG` in
+`.env`: `latest`, or the commit id of a build). `docker compose build` builds it from this checkout
+instead. The database schema is created and migrated by the server at every start.
 
 ### Trying it out locally
 
@@ -48,7 +48,8 @@ Do not put this variant on the internet: there is no TLS.
 ### Reverse proxy
 
 The compose file ships Caddy because it needs no setup. Any other proxy works if it
-forwards WebSockets (`/api/sync/...`, `/api/live/...`, `/api/room/...`), sets `X-Forwarded-For`
+forwards WebSockets (`/api/sync/...`, `/api/live/...`, `/api/room/...`, `/api/blind-room/...`,
+`/api/shared-room/...`, `/api/shared-blind-room/...`), sets `X-Forwarded-For`
 (the server uses its last entry for rate limits when `TRUST_PROXY=1`, which compose sets), and
 allows request bodies up to `MAX_FILE_BYTES` (64 MiB by default). To use your own proxy, remove
 `COMPOSE_PROFILES`, add `ports: ["127.0.0.1:8080:8080"]` to `notation-server` in a
@@ -135,10 +136,10 @@ start an older image on a database a newer one has migrated. PostgreSQL stays on
 
 `/api/info` reports `version` and `edit_format_version`. The edit format is the wire format of
 live editing: the server's host worker and the apps must agree on it, and a client whose format
-differs does not join transparent rooms (it falls back to plain sync, nothing is lost). The rule:
-update the server first when a new app release says it needs a newer edit format, and keep the
-apps within one release of the server. Plain sync works across any app version the file formats
-allow.
+differs falls back to blind-mode live rooms (sequencing relay with client-sealed ops, surfaced as
+`blind_fallback` in `/api/admin/stats`; nothing is lost). The rule: update the server first when
+a new app release says it needs a newer edit format, and keep the apps within one release of the
+server. Plain sync works across any app version the file formats allow.
 
 ## Troubleshooting
 

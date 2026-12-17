@@ -184,6 +184,17 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
   Deleting an account deletes its `blind_rooms`/`blind_room_ops` rows via foreign key cascade and
   removes `DATA_DIR/blind_rooms/<account_id>`.
 
+## Hardening
+
+- **Memory zeroization:** `AuthKey`, `DeviceToken`, `InviteToken`, and `ServerSecret` zeroize their
+  in-memory secret material on drop (`zeroize`).
+- **Supply chain:** CI runs `cargo audit` (advisories) and `cargo deny check` (`deny.toml` license,
+  ban, and source checks) on every push.
+- **Parser fuzzing:** `rust/notation_server/fuzz/` provides libFuzzer targets (`store_path`,
+  `blind_frame`, `worker_frame`, `keybag_and_auth`), and `tests/hardening.rs` exercises 2,000+
+  adversarial inputs deterministically alongside a full cross-account/auth isolation matrix and a
+  step-by-step `0001`→`0005` SQL migration upgrade test.
+
 ## Not in this phase
 
 TLS (run behind a reverse proxy such as Caddy), converting an account between blind and transparent, closing a deleted or disabled account's open sockets at once, and the wire-format vectors with the app.

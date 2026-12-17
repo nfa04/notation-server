@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
+use zeroize::Zeroize;
 
 use super::host::{SavedEvent, SavedOutcome};
 use crate::config::Config;
@@ -23,6 +24,12 @@ use crate::storemeta::{RecordError, content_etag, record_write};
 /// them, so losing the file changes every room's invite (clients fetch it again; nothing else is
 /// lost), and anyone who reads it can join every transparent room of this server.
 pub struct ServerSecret([u8; 32]);
+
+impl Drop for ServerSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl ServerSecret {
     pub fn from_bytes(b: [u8; 32]) -> Self {
