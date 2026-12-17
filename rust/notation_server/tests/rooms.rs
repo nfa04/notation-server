@@ -20,8 +20,8 @@ use common::{
 use futures_util::SinkExt;
 use notation_server::app::AppState;
 use notation_server::ids::{AccountId, DeviceId};
-use notation_server::rooms::ws::{Kind, open as admit};
 use notation_server::revocation::Revocations;
+use notation_server::rooms::ws::{Kind, open as admit};
 use notation_server::rooms::{Limits, Rooms};
 use tokio_tungstenite::tungstenite::Message;
 

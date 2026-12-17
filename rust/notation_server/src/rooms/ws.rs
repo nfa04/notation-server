@@ -15,11 +15,11 @@ use axum::response::{IntoResponse, Response};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use super::hub::{Member, SocketPermit, Waiting};
-use crate::revocation::Watch;
 use super::proof;
 use super::{Limits, Rooms};
 use crate::error::ApiError;
 use crate::ids::AccountId;
+use crate::revocation::Watch;
 
 /// The largest text frame a device may send, in bytes.
 pub const MAX_FRAME_BYTES: usize = 65_536;
@@ -159,7 +159,16 @@ async fn run_live(socket: WebSocket, member: Member, permit: SocketPermit, limit
         gate: FrameGate::new(now),
         last_heard: now,
     };
-    relay_loop(socket, member, session, permit, limits.live_idle, false, &limits).await;
+    relay_loop(
+        socket,
+        member,
+        session,
+        permit,
+        limits.live_idle,
+        false,
+        &limits,
+    )
+    .await;
 }
 
 async fn run_sync(
@@ -213,7 +222,16 @@ async fn run_sync(
         gate,
         last_heard: Instant::now(),
     };
-    relay_loop(socket, member, session, permit, limits.sync_idle, true, &limits).await;
+    relay_loop(
+        socket,
+        member,
+        session,
+        permit,
+        limits.sync_idle,
+        true,
+        &limits,
+    )
+    .await;
 }
 
 /// The state that carries over from the proof to the relaying.

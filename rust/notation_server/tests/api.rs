@@ -221,7 +221,13 @@ async fn info_reports_version_and_registration() {
     assert_eq!(j["edit_format_version"], 1);
     assert_eq!(j["version"], env!("CARGO_PKG_VERSION"));
     assert!(j["features"].as_array().expect("features").len() >= 3);
-    assert!(j["features"].as_array().expect("features").iter().any(|f| f == "password_change"));
+    assert!(
+        j["features"]
+            .as_array()
+            .expect("features")
+            .iter()
+            .any(|f| f == "password_change")
+    );
 }
 
 #[tokio::test]
