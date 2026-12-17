@@ -329,10 +329,7 @@ async fn cross_account_auth_revocation_and_traversal_matrix() {
             call(&app, "GET", "/api/admin/stats", tok, Value::Null).await,
             StatusCode::UNAUTHORIZED
         );
-        assert_eq!(
-            ws_status(&app, "/api/room/n.uninote", tok).await,
-            Err(401)
-        );
+        assert_eq!(ws_status(&app, "/api/room/n.uninote", tok).await, Err(401));
         assert_eq!(
             ws_status(&app, "/api/blind-room/n.uninote", tok).await,
             Err(401)
@@ -341,7 +338,14 @@ async fn cross_account_auth_revocation_and_traversal_matrix() {
 
     // 2. Non-admin -> 403 on admin endpoints.
     assert_eq!(
-        call(&app, "GET", "/api/admin/stats", Some(&alice_tok), Value::Null).await,
+        call(
+            &app,
+            "GET",
+            "/api/admin/stats",
+            Some(&alice_tok),
+            Value::Null
+        )
+        .await,
         StatusCode::FORBIDDEN
     );
 
@@ -550,11 +554,13 @@ async fn step_by_step_schema_upgrade_preserves_existing_data() {
     .execute(&pool)
     .await
     .expect("insert device");
-    sqlx::query("INSERT INTO invites (token_hash, created_at, expires_at) VALUES ($1, 100, 999999)")
-        .bind([4u8; 32].as_slice())
-        .execute(&pool)
-        .await
-        .expect("insert invite");
+    sqlx::query(
+        "INSERT INTO invites (token_hash, created_at, expires_at) VALUES ($1, 100, 999999)",
+    )
+    .bind([4u8; 32].as_slice())
+    .execute(&pool)
+    .await
+    .expect("insert invite");
     sqlx::query(
         "INSERT INTO files (account_id, path, size, etag, modified_at) VALUES ($1, 'notes/a.uninote', 42, 'etag1', 102)",
     )
@@ -572,11 +578,13 @@ async fn step_by_step_schema_upgrade_preserves_existing_data() {
         .execute(&pool)
         .await
         .expect("insert setting");
-    sqlx::query("INSERT INTO audit_log (at, actor, action, target) VALUES (103, $1, 'test.action', 'x')")
-        .bind(alice)
-        .execute(&pool)
-        .await
-        .expect("insert audit");
+    sqlx::query(
+        "INSERT INTO audit_log (at, actor, action, target) VALUES (103, $1, 'test.action', 'x')",
+    )
+    .bind(alice)
+    .execute(&pool)
+    .await
+    .expect("insert audit");
 
     // Step 3: 0003_shares.sql
     sqlx::raw_sql(include_str!("../migrations/0003_shares.sql"))
