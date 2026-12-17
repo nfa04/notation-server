@@ -387,6 +387,10 @@ async fn patch_role(
     .await?;
     let row = fetch_share(&mut tx, id).await?;
     tx.commit().await?;
+    if role != Role::Write {
+        // Live rooms joined through this share were write rooms: end them.
+        state.revocations.share(id);
+    }
     Ok(Json(share_json(&row)))
 }
 
@@ -420,6 +424,7 @@ async fn remove_one(
     )
     .await?;
     tx.commit().await?;
+    state.revocations.share(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -437,7 +442,7 @@ async fn remove_place(
             .bind(place.as_str())
             .fetch_all(&mut *tx)
             .await?;
-    for (id,) in gone {
+    for (id,) in &gone {
         audit(
             &mut tx,
             Some(auth.account.id),
@@ -447,6 +452,9 @@ async fn remove_place(
         .await?;
     }
     tx.commit().await?;
+    for (id,) in gone {
+        state.revocations.share(id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

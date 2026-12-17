@@ -13,7 +13,7 @@ use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::fake_worker::Fake;
-use common::{Client, WAIT, next_binary, open, send_binary};
+use common::{Client, WAIT, close_code, next_binary, open, send_binary};
 use notation_server::app::{AppState, router};
 use notation_server::auth::{AuthKey, Mode, NewAccount, insert_account, insert_device};
 use notation_server::blind::codec::{decode_raw, encode_frame};
@@ -1800,4 +1800,92 @@ async fn shared_live_rooms_enforce_acl_and_relay_edits() {
     let (h, payload) = recv_f(&mut owner_ws).await;
     assert_eq!(h["t"], "op");
     assert_eq!(payload, b"sealed-op-bytes");
+}
+
+/// Joins a blind room through `path` and waits for the welcome.
+async fn join_blind_through(app: &App, path: &str, token: &str, peer_id: &str) -> Client {
+    let mut c = ws(app, path, token).await.expect("upgrade");
+    send_f(
+        &mut c,
+        json!({"t": "hello", "peer_id": peer_id, "last_seq": 0}),
+        &[],
+    )
+    .await;
+    loop {
+        let (h, _) = recv_f(&mut c).await;
+        if h["t"] == "welcome" {
+            return c;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ending_or_downgrading_a_share_closes_live_rooms_opened_through_it() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let t = trio(&app).await;
+    put_file(
+        &app,
+        &t.alice.1,
+        &format!("{PLACE_URI}/note.uninote"),
+        b"v1",
+    )
+    .await;
+    let bob_id = share(&app, &t.alice.1, PLACE, "bobby", "write").await;
+    accept(&app, &t.bob.1, &bob_id).await;
+    let carol_id = share(&app, &t.alice.1, PLACE, "carol1", "write").await;
+    accept(&app, &t.carol.1, &carol_id).await;
+    let room = |id: &str| format!("/api/shared-blind-room/{id}/note.uninote");
+    let mut bob = join_blind_through(&app, &room(&bob_id), &t.bob.1, "b1").await;
+    let mut carol = join_blind_through(&app, &room(&carol_id), &t.carol.1, "c1").await;
+
+    // Making bob's share read-only closes bob's socket; carol's share is untouched.
+    let r = api(
+        &app,
+        "PATCH",
+        &format!("/api/shares/{bob_id}"),
+        Some(&t.alice.1),
+        json!({"role": "read"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(close_code(&mut bob).await, 1008);
+    send_f(&mut carol, json!({"t": "op", "client_seq": 1}), b"still").await;
+    let (ack, _) = recv_f(&mut carol).await;
+    assert_eq!(ack["t"], "ack");
+
+    // Making it writable again does not close anything; removing it does.
+    let r = api(
+        &app,
+        "PATCH",
+        &format!("/api/shares/{bob_id}"),
+        Some(&t.alice.1),
+        json!({"role": "write"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let mut bob = join_blind_through(&app, &room(&bob_id), &t.bob.1, "b2").await;
+    let r = api(
+        &app,
+        "DELETE",
+        &format!("/api/shares/{bob_id}"),
+        Some(&t.alice.1),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(close_code(&mut bob).await, 1008);
+
+    // Removing every share of the place closes carol's socket too.
+    let r = api(
+        &app,
+        "DELETE",
+        &format!("/api/shares?place={PLACE_URI}"),
+        Some(&t.alice.1),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(close_code(&mut carol).await, 1008);
 }

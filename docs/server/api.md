@@ -239,7 +239,9 @@ is 404.
 **Revocation.** An open WebSocket (sync, live, transparent and blind rooms, shared rooms) is closed
 with code 1008 and reason `revoked` as soon as its device is revoked (logout, `DELETE /api/devices/{id}`,
 the admin API, a password change that revokes other devices) or its account is disabled or deleted
-through the admin API. Changes made with the `admin` command line run in another process and are
+through the admin API. A shared room (`/api/shared-room`, `/api/shared-blind-room`) is also closed
+that way when its share is removed, left or set to `read`, or when the owner's account is disabled
+or deleted through the admin API. Changes made with the `admin` command line run in another process and are
 refused at the next connect only.
 
 ### `GET /api/sync/{room}` (WebSocket)

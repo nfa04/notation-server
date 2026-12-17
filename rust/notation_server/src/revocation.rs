@@ -1,5 +1,6 @@
-//! Tells open WebSockets that their account was disabled or deleted, or that their device was
-//! revoked, so they close at once instead of at the next connect.
+//! Tells open WebSockets that their account was disabled or deleted, that their device was
+//! revoked, or that the share they came through was removed or made read-only, so they close at
+//! once instead of at the next connect.
 //!
 //! One broadcast channel carries the events (they are rare). Every open socket holds a [`Watch`]
 //! and waits on [`Watch::fired`] next to its other work. A socket that falls behind the channel
@@ -19,6 +20,8 @@ enum Revoked {
     Account(Uuid),
     /// One device (logout, revoke).
     Device(Uuid),
+    /// One share (removed, left, or no longer writable).
+    Share(Uuid),
 }
 
 /// The sender side, kept in the application state.
@@ -45,6 +48,7 @@ impl Revocations {
             rx: self.tx.subscribe(),
             account: account.as_uuid(),
             device: device.as_uuid(),
+            share: None,
         }
     }
 
@@ -58,6 +62,11 @@ impl Revocations {
     pub fn device(&self, device: Uuid) {
         let _ = self.tx.send(Revoked::Device(device));
     }
+
+    /// Closes the sockets opened through one share. Call after the change is committed.
+    pub fn share(&self, share: Uuid) {
+        let _ = self.tx.send(Revoked::Share(share));
+    }
 }
 
 /// What one open socket waits on.
@@ -65,16 +74,31 @@ pub struct Watch {
     rx: broadcast::Receiver<Revoked>,
     account: Uuid,
     device: Uuid,
+    /// For a socket opened through a share: the share and the owner's account.
+    share: Option<(Uuid, Uuid)>,
 }
 
 impl Watch {
-    /// Completes when this socket's account or device was revoked (or events were missed). Never
-    /// completes otherwise. Safe to use in `select!`: it loses nothing when it is dropped.
+    /// Also fires when `share` ends or stops being writable, or when its owner's account is
+    /// disabled or deleted. Take the watch before the share is checked, so that a change committed
+    /// between the check and the upgrade still reaches the socket.
+    pub fn through_share(mut self, share: Uuid, owner: AccountId) -> Self {
+        self.share = Some((share, owner.as_uuid()));
+        self
+    }
+
+    /// Completes when this socket's account, device or share was revoked (or events were
+    /// missed). Never completes otherwise. Safe to use in `select!`: it loses nothing when it is
+    /// dropped.
     pub async fn fired(&mut self) {
         loop {
             match self.rx.recv().await {
                 Ok(Revoked::Account(a)) if a == self.account => return,
                 Ok(Revoked::Device(d)) if d == self.device => return,
+                Ok(Revoked::Share(s)) if self.share.is_some_and(|(id, _)| id == s) => return,
+                Ok(Revoked::Account(a)) if self.share.is_some_and(|(_, owner)| owner == a) => {
+                    return;
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => return,
                 Err(broadcast::error::RecvError::Closed) => {
@@ -123,6 +147,33 @@ mod tests {
         r.device(d1.as_uuid());
         assert!(fires(&mut w1).await);
         assert!(!fires(&mut w2).await);
+    }
+
+    #[tokio::test]
+    async fn a_share_event_reaches_only_sockets_of_that_share() {
+        let r = Revocations::new();
+        let (a, d) = ids();
+        let owner = AccountId::new();
+        let (share, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut through = r.watch(a, d).through_share(share, owner);
+        let mut through_other = r.watch(a, d).through_share(other, owner);
+        let mut own = r.watch(a, d);
+        r.share(share);
+        assert!(fires(&mut through).await);
+        assert!(!fires(&mut through_other).await);
+        assert!(!fires(&mut own).await);
+    }
+
+    #[tokio::test]
+    async fn the_owner_account_event_reaches_sockets_through_its_shares() {
+        let r = Revocations::new();
+        let (a, d) = ids();
+        let owner = AccountId::new();
+        let mut through = r.watch(a, d).through_share(Uuid::new_v4(), owner);
+        let mut own = r.watch(a, d);
+        r.account(owner.as_uuid());
+        assert!(fires(&mut through).await);
+        assert!(!fires(&mut own).await);
     }
 
     #[tokio::test]

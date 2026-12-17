@@ -57,7 +57,11 @@ either mode (the folder layout is part of the sync design).
 - **Shared live rooms.** Accepted `write` grantees can join the owner's transparent live room via
   `/api/shared-room/{id}/{path}` or blind relay via `/api/shared-blind-room/{id}/{path}`
   (`/api/room-invite?share={id}`). `read` grantees are rejected with `403 share_read_only`, and
-  pending, ended, or foreign shares answer `404`.
+  pending, ended, or foreign shares answer `404`. The share is checked when the socket opens; an
+  open shared-room socket is closed (1008 `revoked`) as soon as the share is removed, left or set
+  to `read`, or the owner's account is disabled or deleted, so a grantee cannot keep writing
+  through a room opened before the change. The socket subscribes to these events before the
+  share is checked, so a change in between is not missed.
 - **What a grantee can do:** list, read, and (role `write`) create, overwrite, move and delete
   files **below the place only**, and leave the share. **What they cannot:** see anything outside
   the place or the owner's other shares, remove or move the place itself, change the role, share
@@ -71,7 +75,8 @@ either mode (the folder layout is part of the sync design).
   existence leak, and no difference between pending, ended and foreign shares).
 - **Changes re-check the share.** A write, delete or move re-checks, inside the transaction that
   holds the owner's lock, that the share is still accepted and writable and that neither account is
-  disabled, so ending a share stops a write already on its way.
+  disabled, so ending a share stops a write already on its way. Live rooms are covered by the
+  socket closing described under *Shared live rooms*.
 - Disabling an account blocks its shares at once (a disabled owner's shares answer 404 for the
   grantee); deleting an account deletes the shares it owns or received (foreign key cascade).
 - **People search** reveals usernames of enabled accounts (prefix, at least 2 characters, 10 at
