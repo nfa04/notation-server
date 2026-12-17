@@ -7,7 +7,7 @@
     "hash_length": 32,
     "version": "0x13"
   },
-  "salt": "sha256(\"notation-server salt v1\" \\n address \\n username)",
+  "salt": "sha256(\"notation-server salt v1\" \\n address \\n username), or when the server has a kdf_salt: sha256(\"notation-server salt v2\" \\n kdf_salt \\n username)",
   "hkdf": {
     "hash": "sha256",
     "salt": "",
@@ -56,6 +56,28 @@
         "aad": "notation-server-keybag-v1|bob_2",
         "nonce_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b",
         "sealed_b64url": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7bHXRJKPB-_B5S3knvE7aqi9ZGUzFWnZdZCTIfpyM-lTK8XfyCWRqsaqiVCxFHeE6QrwybaZ9s0s7Pebv0nH-BV5TM6v0FldeWLY7fypPHWLawW-Ja-I"
+      }
+    },
+    {
+      "name": "server-salt",
+      "input": {
+        "address": "https://tunnel.example.net",
+        "username": "Carol",
+        "password_utf8_hex": "636f727265637420686f727365206261747465727920737461706c65"
+      },
+      "kdf_salt": "0123456789abcdef0123456789abcdef",
+      "address_normalised": "https://tunnel.example.net",
+      "username_normalised": "carol",
+      "salt_hex": "44e41d9fb235208d99fdf95aaf262e941a40d701a82e70c5425d61a48da8d9a8",
+      "argon2id_hex": "5fac2804091c6bb025edc7abef1e4640a7fc9aae1a5bd834612a0f3145485edc",
+      "auth_key": "QzCXNEcl5QsohtakjQieus_80IulwwxdsPV0nh4gaqg",
+      "keybag_key_hex": "aa8f0c8498d5c525e065b4532aa9b2dbf787d40eb773b8e80a65339431d49cf9",
+      "keybag": {
+        "profile_secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "plain_json": "{\"v\":1,\"profile_secret\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"}",
+        "aad": "notation-server-keybag-v1|carol",
+        "nonce_hex": "6465666768696a6b6c6d6e6f707172737475767778797a7b",
+        "sealed_b64url": "ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp75n3IbC5cX_Isa-MBUQSdfZNKyfJNUNY_jSexJpu58dmY1RsHBoDFV_ghXvM93OufVXyU5bpVf57gZq2NB07mzGMG9vooyAmk4FTt_CgIEuHvEJuDAiM"
       }
     }
   ]

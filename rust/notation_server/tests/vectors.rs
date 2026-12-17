@@ -28,14 +28,19 @@ fn the_apps_sign_in_vectors_hold() {
     .expect("params");
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let cases = doc["cases"].as_array().expect("cases");
-    assert!(cases.len() >= 2);
+    assert!(cases.len() >= 3);
     for case in cases {
         let name = case["name"].as_str().expect("name");
         let address = case["address_normalised"].as_str().expect("address");
         let user = case["username_normalised"].as_str().expect("user");
         let mut h = Sha256::new();
-        h.update(b"notation-server salt v1\n");
-        h.update(address.as_bytes());
+        if let Some(kdf_salt) = case["kdf_salt"].as_str() {
+            h.update(b"notation-server salt v2\n");
+            h.update(kdf_salt.as_bytes());
+        } else {
+            h.update(b"notation-server salt v1\n");
+            h.update(address.as_bytes());
+        }
         h.update(b"\n");
         h.update(user.as_bytes());
         let salt = h.finalize();

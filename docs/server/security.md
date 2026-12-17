@@ -25,8 +25,9 @@ either mode (the folder layout is part of the sync design).
   does not allow a login (the server needs the key itself). Verification is constant time; an
   unknown user costs the same work as a wrong key and gets the same answer.
 - The client must use a separate derivation for the key that wraps the keybag, so the server's
-  `auth_key` cannot open it. The Argon2 salt must be known before login; the planned rule is a
-  salt derived from the server address and username (client side, phase 1b vectors).
+  `auth_key` cannot open it. The Argon2 salt must be known before login: it is derived from the
+  server's random `kdf_salt` (public, in `/api/info`, made by migration 0006) and the user name, not from the
+  address, so one account opens from every address of the server.
 - Device tokens and invite tokens are 256 random bits from the operating system. Only their
   SHA-256 is stored; lookups compare the stored hash in constant time. A token can be revoked
   (logout, `DELETE /devices/{id}`); disabling an account stops all its tokens at once.

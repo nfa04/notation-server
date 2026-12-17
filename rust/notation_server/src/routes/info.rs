@@ -25,7 +25,15 @@ pub async fn info(State(state): State<AppState>) -> Json<Value> {
     if state.cfg.web_dir.is_some() {
         features.push("web_app");
     }
+    // The random salt of this server's password keys (the clients put it in the Argon2 salt, so the
+    // same account opens from any address of the server). Not a secret.
+    let kdf_salt: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = 'kdf_salt'")
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
     Json(json!({
+        "kdf_salt": kdf_salt,
         "name": "notation-server",
         "version": env!("CARGO_PKG_VERSION"),
         "edit_format_version": EDIT_FORMAT_VERSION,
