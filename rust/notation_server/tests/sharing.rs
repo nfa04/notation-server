@@ -1889,3 +1889,29 @@ async fn ending_or_downgrading_a_share_closes_live_rooms_opened_through_it() {
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert_eq!(close_code(&mut carol).await, 1008);
 }
+
+#[tokio::test]
+async fn downgrading_a_share_by_posting_it_again_closes_live_rooms_opened_through_it() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let t = trio(&app).await;
+    let id = share(&app, &t.alice.1, PLACE, "bobby", "write").await;
+    accept(&app, &t.bob.1, &id).await;
+    let room = format!("/api/shared-blind-room/{id}/note.uninote");
+    let mut bob = join_blind_through(&app, &room, &t.bob.1, "b1").await;
+
+    // Re-POSTing the share is the documented way to change its role.
+    let r = api(
+        &app,
+        "POST",
+        "/api/shares",
+        Some(&t.alice.1),
+        json!({"place": PLACE, "username": "bobby", "role": "read"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["id"], Value::String(id.clone()));
+    assert_eq!(r.json()["role"], "read");
+    assert_eq!(close_code(&mut bob).await, 1008);
+}

@@ -294,6 +294,10 @@ async fn create(
     .await?;
     let row = fetch_share(&mut tx, id).await?;
     tx.commit().await?;
+    if !inserted && role != Role::Write {
+        // Live rooms joined through this share were write rooms: end them.
+        state.revocations.share(id);
+    }
     Ok(Json(share_json(&row)))
 }
 
