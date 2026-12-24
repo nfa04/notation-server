@@ -56,13 +56,31 @@ pub async fn run_peer(
     let mut beat = interval(limits.ping_every.max(Duration::from_millis(10)));
     beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     beat.tick().await;
+    enum Event {
+        Incoming(Option<Result<Message, axum::Error>>),
+        Out(Option<PeerOut>),
+        Kicked,
+        Tick,
+    }
+
     loop {
-        tokio::select! {
+        let ev = tokio::select! {
+            biased;
             () = permit.revoked() => {
                 close(&mut socket, CLOSE_POLICY, REVOKED, &limits).await;
                 break;
             }
-            incoming = socket.recv() => {
+            ev = async {
+                tokio::select! {
+                    incoming = socket.recv() => Event::Incoming(incoming),
+                    out = session.recv() => Event::Out(out),
+                    () = kick.cancelled() => Event::Kicked,
+                    _ = beat.tick() => Event::Tick,
+                }
+            } => ev,
+        };
+        match ev {
+            Event::Incoming(incoming) => {
                 let Some(Ok(msg)) = incoming else { break };
                 let now = Instant::now();
                 match msg {
@@ -80,7 +98,8 @@ pub async fn run_peer(
                         match sent {
                             Ok(Ok(())) => {}
                             Ok(Err(_)) => {
-                                close(&mut socket, CLOSE_TRY_AGAIN, "host restarting", &limits).await;
+                                close(&mut socket, CLOSE_TRY_AGAIN, "host restarting", &limits)
+                                    .await;
                                 break;
                             }
                             Err(_) => {
@@ -97,23 +116,21 @@ pub async fn run_peer(
                     Message::Close(_) => break,
                 }
             }
-            out = session.recv() => match out {
-                Some(PeerOut::Frame(bytes)) => {
-                    if !send(&mut socket, Message::Binary(bytes.into()), &limits).await {
-                        break;
-                    }
-                }
-                Some(PeerOut::Close { code, reason }) => {
-                    close(&mut socket, code, reason, &limits).await;
+            Event::Out(Some(PeerOut::Frame(bytes))) => {
+                if !send(&mut socket, Message::Binary(bytes.into()), &limits).await {
                     break;
                 }
-                None => break,
-            },
-            () = kick.cancelled() => {
+            }
+            Event::Out(Some(PeerOut::Close { code, reason })) => {
+                close(&mut socket, code, reason, &limits).await;
+                break;
+            }
+            Event::Out(None) => break,
+            Event::Kicked => {
                 close(&mut socket, CLOSE_TRY_AGAIN, "too slow", &limits).await;
                 break;
             }
-            _ = beat.tick() => {
+            Event::Tick => {
                 if last_heard.elapsed() > limits.live_idle {
                     close(&mut socket, CLOSE_GOING_AWAY, "idle", &limits).await;
                     break;
