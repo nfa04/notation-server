@@ -43,6 +43,8 @@ enum Command {
     Backup,
     /// Exits 0 when the server on this machine answers /api/health (for container health checks).
     Healthcheck,
+    /// Starts the host worker once and checks that it can reach only its account's files.
+    CheckWorker,
 }
 
 #[derive(Subcommand)]
@@ -105,7 +107,48 @@ async fn main() -> ExitCode {
 
 type AnyError = Box<dyn std::error::Error>;
 
+/// Starts the host worker once, confined as for a room, and says how that went.
+async fn check_worker() -> Result<(), AnyError> {
+    use notation_server::worker::{
+        ProcessLauncher, SavedFn, SavedOutcome, WorkerConfig, Workers, sandbox,
+    };
+    let bin = std::env::var_os("HOST_WORKER_BIN")
+        .filter(|v| !v.is_empty())
+        .ok_or("HOST_WORKER_BIN is not set")?;
+    let data = std::env::var_os("DATA_DIR").unwrap_or_else(|| "data".into());
+    let launcher = ProcessLauncher {
+        bin: bin.into(),
+        root: std::path::PathBuf::from(data).join("store"),
+        max_rooms: 1,
+        require_sandbox: false,
+    };
+    let saved: SavedFn = std::sync::Arc::new(|_| Box::pin(async { SavedOutcome::Refused }));
+    let launcher = std::sync::Arc::new(launcher);
+    let workers = Workers::new(WorkerConfig::default(), Some(launcher), saved);
+    workers.warm_up().await;
+    let status = workers.status();
+    let version = status
+        .worker_version
+        .ok_or("the host worker did not start")?;
+    if !status.usable {
+        return Err("the host worker does not fit this server version".into());
+    }
+    println!("The host worker starts (version {version}).");
+    if status.confined == Some(true) && sandbox::works_here().await? {
+        println!("The kernel holds each worker to the files of its account.");
+        Ok(())
+    } else {
+        Err(
+            "the kernel does not confine host workers here (Landlock is missing or not allowed)"
+                .into(),
+        )
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), AnyError> {
+    if matches!(cli.command, Command::CheckWorker) {
+        return check_worker().await;
+    }
     if matches!(cli.command, Command::Healthcheck) {
         let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
         let outcome = notation_server::healthcheck::probe(&bind).await;
@@ -125,7 +168,7 @@ async fn run(cli: Cli) -> Result<(), AnyError> {
     db::migrate(&pool).await?;
     match cli.command {
         Command::Serve => serve(pool, cfg).await,
-        Command::Backup | Command::Healthcheck => Ok(()),
+        Command::Backup | Command::Healthcheck | Command::CheckWorker => Ok(()),
         Command::Admin {
             command:
                 AdminCommand::Create {

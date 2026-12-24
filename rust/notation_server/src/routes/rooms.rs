@@ -141,14 +141,14 @@ fn join_error(e: JoinError) -> ApiError {
 
 /// What both transparent-room endpoints check first: the owner account is transparent, the
 /// server has a room secret and the worker is usable.
-fn admit_transparent(state: &AppState, owner_mode: Mode) -> Result<(), ApiError> {
+fn admit_transparent(state: &AppState, owner: AccountId, owner_mode: Mode) -> Result<(), ApiError> {
     if owner_mode != Mode::Transparent {
         return Err(ApiError::Conflict("blind_account"));
     }
     if state.server_secret.is_none() {
         return Err(unavailable(Unavailable::NoServerSecret));
     }
-    state.workers.availability().map_err(unavailable)?;
+    state.workers.availability_for(owner).map_err(unavailable)?;
     Ok(())
 }
 
@@ -319,7 +319,7 @@ async fn room(
     };
     let (token, protocol) = find_token(&headers, &ws).ok_or(ApiError::Unauthorized)?;
     let who = authorize_token(&state, &token).await?;
-    admit_transparent(&state, who.account.mode)?;
+    admit_transparent(&state, who.account.id, who.account.mode)?;
     let path = StorePath::parse(&raw).map_err(|_| ApiError::BadRequest("bad_path"))?;
     let watch = state.revocations.watch(who.account.id, who.device_id);
     join_transparent_room(
@@ -355,7 +355,7 @@ async fn shared_room(
     let watch = state.revocations.watch(who.account.id, who.device_id);
     let r = shares::resolve(&state, &who, &id).await?;
     r.writable()?;
-    admit_transparent(&state, r.owner_mode)?;
+    admit_transparent(&state, r.owner, r.owner_mode)?;
     let path = r.file(&raw)?;
     let watch = watch.through_share(r.guard.share, r.owner);
     join_transparent_room(
@@ -509,7 +509,7 @@ async fn invite(
     let client_mismatch = q
         .edit_format
         .is_some_and(|v| v != crate::EDIT_FORMAT_VERSION);
-    let worker_err = state.workers.availability().err();
+    let worker_err = state.workers.availability_for(owner).err();
     if !client_mismatch && worker_err.is_none() {
         return Ok(Json(json!({
             "mode": "transparent",

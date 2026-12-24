@@ -48,6 +48,7 @@ fn test_config(dir: &std::path::Path, url: &str) -> Config {
         host_worker_bin: None,
         host_worker_eager: false,
         host_worker_max_rooms: 8,
+        host_worker_require_sandbox: false,
         web_dir: None,
     }
 }

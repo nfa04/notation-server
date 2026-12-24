@@ -20,8 +20,11 @@ pub struct Config {
     pub host_worker_bin: Option<PathBuf>,
     /// Start the worker at server start (`HOST_WORKER_EAGER=1`) instead of at the first room.
     pub host_worker_eager: bool,
-    /// Rooms the worker may host at once (`HOST_WORKER_MAX_ROOMS`).
+    /// Rooms that may be open at once, of all accounts together (`HOST_WORKER_MAX_ROOMS`).
     pub host_worker_max_rooms: u32,
+    /// Host no rooms where the kernel cannot hold a worker to its account's files
+    /// (`HOST_WORKER_SANDBOX=require`; the default, `auto`, hosts them with a warning).
+    pub host_worker_require_sandbox: bool,
     /// A built web app to serve at `/` (`WEB_DIR`); unset means the server speaks only `/api`.
     pub web_dir: Option<PathBuf>,
 }
@@ -32,12 +35,26 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("{0} is not a valid number")]
     BadNumber(&'static str),
+    #[error("{0} must be {1}")]
+    BadChoice(&'static str, &'static str),
 }
 
 fn number(name: &'static str, default: u64) -> Result<u64, ConfigError> {
     match std::env::var(name) {
         Ok(v) => v.trim().parse().map_err(|_| ConfigError::BadNumber(name)),
         Err(_) => Ok(default),
+    }
+}
+
+/// (a value that is not understood is an error: a typing mistake must not turn the protection off)
+fn require_sandbox(value: Option<&str>) -> Result<bool, ConfigError> {
+    match value.map(str::trim) {
+        None | Some("" | "auto") => Ok(false),
+        Some("require") => Ok(true),
+        Some(_) => Err(ConfigError::BadChoice(
+            "HOST_WORKER_SANDBOX",
+            "auto or require",
+        )),
     }
 }
 
@@ -64,6 +81,9 @@ impl Config {
             host_worker_eager: number("HOST_WORKER_EAGER", 0)? != 0,
             host_worker_max_rooms: u32::try_from(number("HOST_WORKER_MAX_ROOMS", 64)?)
                 .map_err(|_| ConfigError::BadNumber("HOST_WORKER_MAX_ROOMS"))?,
+            host_worker_require_sandbox: require_sandbox(
+                std::env::var("HOST_WORKER_SANDBOX").ok().as_deref(),
+            )?,
             web_dir: std::env::var_os("WEB_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
@@ -98,6 +118,10 @@ impl std::fmt::Debug for Config {
             .field("host_worker_bin", &self.host_worker_bin)
             .field("host_worker_eager", &self.host_worker_eager)
             .field("host_worker_max_rooms", &self.host_worker_max_rooms)
+            .field(
+                "host_worker_require_sandbox",
+                &self.host_worker_require_sandbox,
+            )
             .field("web_dir", &self.web_dir)
             .finish()
     }
@@ -106,6 +130,15 @@ impl std::fmt::Debug for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sandbox_setting_is_auto_or_require() {
+        for auto in [None, Some(""), Some("auto")] {
+            assert!(!require_sandbox(auto).unwrap());
+        }
+        assert!(require_sandbox(Some("require")).unwrap());
+        assert!(require_sandbox(Some("required")).is_err());
+    }
 
     #[test]
     fn debug_redacts_database_url() {
@@ -122,6 +155,7 @@ mod tests {
             host_worker_bin: None,
             host_worker_eager: false,
             host_worker_max_rooms: 64,
+            host_worker_require_sandbox: false,
             web_dir: None,
         };
         let out = format!("{cfg:?}");

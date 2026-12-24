@@ -140,6 +140,7 @@ fn default_workers(db: &PgPool, cfg: &Config) -> Arc<Workers> {
                 bin: bin.clone(),
                 root: cfg.store_dir(),
                 max_rooms: cfg.host_worker_max_rooms,
+                require_sandbox: cfg.host_worker_require_sandbox,
             };
             Some(Arc::new(launcher) as Arc<dyn Launcher>)
         } else {
@@ -153,7 +154,11 @@ fn default_workers(db: &PgPool, cfg: &Config) -> Arc<Workers> {
         let (pool, cfg) = (pool.clone(), Arc::clone(&shared));
         Box::pin(async move { record_saved(&pool, &cfg, &ev).await })
     });
-    Workers::new(WorkerConfig::default(), launcher, saved)
+    let worker_cfg = WorkerConfig {
+        max_rooms: cfg.host_worker_max_rooms as usize,
+        ..WorkerConfig::default()
+    };
+    Workers::new(worker_cfg, launcher, saved)
 }
 
 /// The address of the client, for rate limiting only (kept in memory, never logged or stored).

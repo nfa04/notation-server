@@ -20,9 +20,10 @@ use notation_server::auth::{AuthKey, Mode, NewAccount, insert_account, insert_de
 use notation_server::config::Config;
 use notation_server::db;
 use notation_server::ids::{AccountId, StorePath};
+use notation_server::worker::codec::{Message, Read, read_message, write_message};
 use notation_server::worker::{
-    JoinRequest, PeerOut, ProcessLauncher, SavedEvent, SavedFn, SavedOutcome, ServerSecret,
-    WorkerConfig, Workers,
+    JoinRequest, Launcher, PeerOut, ProcessLauncher, SavedEvent, SavedFn, SavedOutcome,
+    ServerSecret, WorkerConfig, Workers,
 };
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
@@ -76,6 +77,7 @@ async fn the_real_worker_hosts_a_room_writes_the_note_and_survives_garbage() {
         bin,
         root: root.path().to_path_buf(),
         max_rooms: 8,
+        require_sandbox: true,
     };
     let cfg = WorkerConfig {
         hello_timeout: Duration::from_secs(30),
@@ -143,7 +145,59 @@ async fn the_real_worker_hosts_a_room_writes_the_note_and_survives_garbage() {
         "an unchanged note is not rewritten"
     );
 
+    assert_eq!(workers.status().confined, Some(true));
     workers.shutdown().await;
+
+    // The worker of one account is told to open the note of another: the kernel refuses it the
+    // file, which the other account's worker does open.
+    let other = AccountId::new();
+    let theirs = root.path().join(other.to_string()).join("notes");
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::write(theirs.join("n.uninote"), &bytes).unwrap();
+    let launcher = ProcessLauncher {
+        bin: worker_bin().unwrap(),
+        root: root.path().to_path_buf(),
+        max_rooms: 8,
+        require_sandbox: true,
+    };
+    assert_eq!(answer(&launcher, account, account).await, "room_opened");
+    assert_eq!(answer(&launcher, other, other).await, "room_opened");
+    assert_eq!(answer(&launcher, account, other).await, "error");
+}
+
+/// What the worker of `mine` answers when it is told to open the note of `whose`.
+async fn answer(launcher: &ProcessLauncher, mine: AccountId, whose: AccountId) -> String {
+    let mut worker = launcher.launch(Some(mine)).await.expect("launch");
+    assert!(worker.confined);
+    let open = Message::new(
+        "open_room",
+        serde_json::json!({
+            "room": "r",
+            "path": format!("{whose}/notes/n.uninote"),
+            "secret": URL_SAFE_NO_PAD.encode([3u8; 32]),
+            "create": false,
+            "host_name": "alice",
+            "host_uid": "server:test",
+        }),
+        Vec::new(),
+    );
+    let hello = Message::new("hello", serde_json::json!({"protocol": 1}), Vec::new());
+    write_message(&mut worker.writer, &hello).await.unwrap();
+    write_message(&mut worker.writer, &open).await.unwrap();
+    timeout(Duration::from_secs(60), async {
+        loop {
+            match read_message(&mut worker.reader, 1 << 26).await.unwrap() {
+                Read::Message(m) if m.kind() == "hello" => {}
+                Read::Message(m) => {
+                    eprintln!("answer: {} {:?}", m.kind(), m.header);
+                    return m.kind().to_owned();
+                }
+                _ => panic!("the worker ended"),
+            }
+        }
+    })
+    .await
+    .expect("an answer")
 }
 
 fn test_config(dir: &std::path::Path, url: &str, bin: PathBuf) -> Config {
@@ -160,6 +214,7 @@ fn test_config(dir: &std::path::Path, url: &str, bin: PathBuf) -> Config {
         host_worker_bin: Some(bin),
         host_worker_eager: false,
         host_worker_max_rooms: 8,
+        host_worker_require_sandbox: true,
         web_dir: None,
     }
 }

@@ -24,6 +24,7 @@ fn config(dir: &std::path::Path, web: Option<&std::path::Path>) -> Config {
         host_worker_bin: None,
         host_worker_eager: false,
         host_worker_max_rooms: 1,
+        host_worker_require_sandbox: false,
         web_dir: web.map(std::path::Path::to_path_buf),
     }
 }

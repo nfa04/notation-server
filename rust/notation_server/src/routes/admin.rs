@@ -262,6 +262,8 @@ async fn stats(
             "version": w.worker_version,
             "edit_format_version": w.edit_format_version,
             "reason": w.reason,
+            "processes": w.processes,
+            "confined": w.confined,
         },
     })))
 }

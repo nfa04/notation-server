@@ -461,3 +461,119 @@ async fn shutdown_asks_the_worker_to_exit() {
     s.workers.shutdown().await;
     assert_eq!(s.fake.count("shutdown"), 1);
 }
+
+#[tokio::test]
+async fn every_account_has_a_worker_of_its_own() {
+    let s = setup();
+    let _a = join(&s, "n.uninote", 1).await;
+    let _b = join(&s, "n.uninote", 2).await;
+    let _again = join(&s, "m.uninote", 1).await;
+    let started = s.fake.accounts.lock().unwrap().clone();
+    assert_eq!(started, vec![Some(account(1)), Some(account(2))]);
+    assert_eq!(s.workers.status().processes, 2);
+    assert_eq!(s.workers.room_count(), 3);
+}
+
+#[tokio::test]
+async fn a_worker_is_not_believed_about_the_notes_of_another_account() {
+    let s = setup();
+    let mut a = join(&s, "n.uninote", 1).await;
+    let _ = next_binary(&mut a).await;
+    let theirs = format!("claim {}/n.uninote", account(2));
+    send_binary(&mut a, theirs.as_bytes()).await;
+    // (its own account's note is recorded: a room can be let go of before the worker wrote it)
+    let own = format!("claim {}/late.uninote", account(1));
+    send_binary(&mut a, own.as_bytes()).await;
+    assert!(eventually(|| !s.saved.lock().unwrap().is_empty()).await);
+    let seen = s.saved.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].account, account(1));
+    assert_eq!(seen[0].path.as_str(), "late.uninote");
+}
+
+#[tokio::test]
+async fn a_crash_takes_only_the_rooms_of_its_own_account() {
+    let mut cfg = fast();
+    cfg.max_crashes = 1;
+    let s = setup_with(cfg, Limits::default(), SavedOutcome::Recorded, 8);
+    let mut a = join(&s, "n.uninote", 1).await;
+    let mut b = join(&s, "n.uninote", 2).await;
+    let _ = next_binary(&mut a).await;
+    let _ = next_binary(&mut b).await;
+    s.fake.crash_of(account(1));
+    assert_eq!(close_code(&mut a).await, 1013);
+    send_binary(&mut b, b"still here").await;
+    assert_eq!(next_binary(&mut b).await.unwrap(), b"echo:still here");
+    // the first account is benched now, and nobody else is
+    assert_eq!(
+        s.workers.availability_for(account(1)),
+        Err(Unavailable::CrashedTooOften)
+    );
+    assert_eq!(s.workers.availability_for(account(2)), Ok(()));
+    assert!(s.workers.usable());
+    let _c = join(&s, "n.uninote", 3).await;
+}
+
+#[tokio::test]
+async fn the_room_limit_counts_the_rooms_of_all_accounts() {
+    let mut cfg = fast();
+    cfg.max_rooms = 2;
+    let s = setup_with(cfg, Limits::default(), SavedOutcome::Recorded, 8);
+    let a = join(&s, "n.uninote", 1).await;
+    let _b = join(&s, "n.uninote", 2).await;
+    let headers = [("x-account", "3")];
+    let third = open(&s.router, "/room/n.uninote", &headers, &[]).await;
+    assert_eq!(third.err(), Some(429));
+    assert_eq!(s.fake.launched(), 2, "no worker for a room without a place");
+    // a second peer of an open room needs no place
+    let b2 = join(&s, "n.uninote", 2).await;
+    drop(b2);
+    drop(a);
+    assert!(eventually(|| s.workers.room_count() == 1).await);
+    let _c = join(&s, "n.uninote", 3).await;
+}
+
+#[tokio::test]
+async fn a_worker_without_rooms_exits_and_a_new_room_starts_one_again() {
+    let mut cfg = fast();
+    cfg.idle_after = Duration::from_millis(100);
+    let s = setup_with(cfg, Limits::default(), SavedOutcome::Recorded, 8);
+    let mut c = join(&s, "n.uninote", 1).await;
+    let _ = next_binary(&mut c).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(s.fake.count("shutdown"), 0, "a room is open");
+    drop(c);
+    assert!(eventually(|| s.fake.count("shutdown") == 1).await);
+    assert!(eventually(|| !s.fake.runs(account(1))).await);
+    assert_eq!(s.workers.availability_for(account(1)), Ok(()));
+    // at once: exiting for want of rooms is no crash and has no delay
+    let mut again = join(&s, "n.uninote", 1).await;
+    assert_eq!(next_binary(&mut again).await.unwrap(), b"welcome");
+    assert_eq!(s.fake.launched(), 2);
+}
+
+#[tokio::test]
+async fn deleting_an_account_ends_its_worker() {
+    let s = setup();
+    let mut a = join(&s, "n.uninote", 1).await;
+    let _b = join(&s, "n.uninote", 2).await;
+    let _ = next_binary(&mut a).await;
+    s.workers.drop_account_rooms(account(1)).await;
+    assert_eq!(close_code(&mut a).await, 1008);
+    assert!(eventually(|| !s.fake.runs(account(1))).await);
+    assert!(s.fake.runs(account(2)));
+    assert!(s.saved.lock().unwrap().is_empty(), "nothing was written");
+}
+
+#[tokio::test]
+async fn warming_up_starts_a_worker_of_no_account_and_lets_it_go() {
+    let s = setup();
+    s.workers.warm_up().await;
+    assert_eq!(*s.fake.accounts.lock().unwrap(), vec![None]);
+    assert_eq!(s.fake.count("shutdown"), 1);
+    let status = s.workers.status();
+    assert_eq!(status.state, "idle");
+    assert_eq!(status.worker_version.as_deref(), Some("fake"));
+    assert_eq!(status.confined, Some(true));
+    let _a = join(&s, "n.uninote", 1).await;
+}

@@ -40,6 +40,7 @@ services:
       MAX_SOCKETS_PER_ACCOUNT: ${MAX_SOCKETS_PER_ACCOUNT:-32}
       HOST_WORKER_EAGER: ${HOST_WORKER_EAGER:-0}
       HOST_WORKER_MAX_ROOMS: ${HOST_WORKER_MAX_ROOMS:-64}
+      HOST_WORKER_SANDBOX: ${HOST_WORKER_SANDBOX:-auto}
       RUST_LOG: ${RUST_LOG:-notation_server=info}
     volumes:
       - data:/data

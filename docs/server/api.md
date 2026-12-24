@@ -275,7 +275,7 @@ For **transparent** accounts only (the server can read their notes; see security
 is the session host: the host worker (`host_worker/`, the app's own host code) hosts one headless
 session per open note, and this server only authenticates peers and carries frames. `/api/info`
 lists `transparent_rooms` in `features` only while a worker is usable (configured, same
-`edit_format_version`, not benched for crashing).
+`edit_format_version`, and it does start).
 
 Version 1 admits only the **owner's own devices**: the room is keyed by the account and the note's
 path in that account's store; sharing between accounts is a later phase.
@@ -326,10 +326,13 @@ recorded and ends the room (peers closed with 1008, nothing sensitive logged); t
 had already written stay on disk ahead of the metadata until the next successful save (the same
 caveat as a failed database write after a store `PUT`).
 
-**Worker crash.** All peers are closed with 1013 and the rooms forgotten; the worker restarts with
+**Worker crash.** Every account has a worker process of its own. When it dies, all peers of that
+account's rooms are closed with 1013 and the rooms forgotten; the worker restarts with
 a growing delay (1 s, 2 s, ... up to 60 s). Clients reconnect; the first one opens the room again
 from the last file the worker wrote. Within the delay the endpoint answers 503; after 5 crashes in
-a row the worker is benched for 5 minutes (`/api/info` stops listing `transparent_rooms`).
+a row the account's worker is benched for 5 minutes (`room-invite` offers blind mode meanwhile). When
+workers do not even start 5 times in a row, that holds for all accounts and `/api/info` stops listing
+`transparent_rooms`. A worker without rooms exits after a minute; the next room starts one again.
 Sessions do not resume across a restart (the worker holds the live state).
 
 ### `GET /api/room-invite?path=<path>&edit_format=<u32>&share=<id>&mode=<blind|transparent>`
@@ -470,13 +473,15 @@ used.
  "total_bytes": 123456, "live_rooms": 1, "sync_rooms": 3, "transparent_rooms": 0,
  "blind_rooms": 1, "blind_fallback": null,
  "worker": {"state": "ready", "usable": true, "benched": false, "version": "0.1.0",
-            "edit_format_version": 1, "reason": null}}
+            "edit_format_version": 1, "reason": null, "processes": 1, "confined": true}}
 ```
 `live_rooms` and `sync_rooms` are the blind rooms with someone in them, `transparent_rooms` the ones
 the host worker hosts. `worker.state` is `not_configured`, `idle` (not started yet), `ready`, `down`
-(crashed, restarting) or `refused` (its edit format differs); `benched` is true while it waits out a
+(crashed, restarting; `ready` as long as any account's worker runs) or `refused` (its edit format differs); `benched` is true while it waits out a
 crash streak; `version` and `edit_format_version` are what the worker said in its last hello;
-`reason` says why no room can be offered, when none can.
+`reason` says why no room can be offered, when none can. `processes` is the number of workers running (one
+for each account with a room open); `confined` says whether the kernel holds a worker to its account's
+files (null until one was started; see security.md).
 
 ### Settings
 
@@ -522,9 +527,10 @@ last `X-Forwarded-For` entry.
 `RATE_ACCOUNT_PER_MIN`, `MAX_SOCKETS_PER_ACCOUNT` (32). Migrations run at start. `DEFAULT_QUOTA_BYTES` is only the starting value of the `default_quota_bytes` setting.
 
 Host worker: `HOST_WORKER_BIN` (path of the `host_worker` executable; without it transparent rooms
-answer 503 and are not listed in `/api/info`), `HOST_WORKER_EAGER=1` (start it at server start so
+answer 503 and are not listed in `/api/info`), `HOST_WORKER_EAGER=1` (try it at server start so
 a version mismatch shows in `/api/info` at once, instead of at the first room),
-`HOST_WORKER_MAX_ROOMS` (64). The worker is started as `host_worker --root <DATA_DIR>/store
+`HOST_WORKER_MAX_ROOMS` (64, of all accounts together), `HOST_WORKER_SANDBOX` (`auto`: where the kernel
+cannot confine a worker to its account's files, rooms are hosted with a warning; `require`: not at all). A worker is started as `host_worker --root <DATA_DIR>/store
 --max-rooms N`. `DATA_DIR/server_secret` (32 random bytes, mode 0600, made on first start) is the
 secret the room secrets are derived from; back it up with `DATA_DIR`.
 

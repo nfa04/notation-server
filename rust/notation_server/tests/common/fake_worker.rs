@@ -4,11 +4,13 @@
 //! Behaviour: says hello (with the configured edit-format version); `open_room` is answered with
 //! `room_opened` (or `error bad_note` when the path contains `bad`); `peer_joined` is answered
 //! with a `frame` containing `welcome`; a `frame` is answered with `echo:<body>`, except `kick`,
-//! which is answered with `close_peer`, and `save`, which is answered with `saved`; `close_room` writes a file of `write_bytes` bytes at the
+//! which is answered with `close_peer`, `claim <path>`, which is answered with a `saved` for that
+//! path and a room nobody knows, and `save`, which is answered with `saved`; `close_room` writes a file of `write_bytes` bytes at the
 //! note's path under `root` (when given), then answers `saved` and `room_closed`; `shutdown` is
 //! answered with `bye`.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use notation_server::ids::AccountId;
 use notation_server::worker::codec::{Message, Read, read_message, write_message};
 use notation_server::worker::{BoxFuture, Launched, Launcher};
 use serde_json::json;
@@ -33,7 +36,9 @@ pub struct Fake {
     /// Whether `save` also writes `write_bytes` bytes to the note's file (as the real worker does).
     pub write_on_save: std::sync::atomic::AtomicBool,
     pub root: Mutex<Option<PathBuf>>,
-    current: Mutex<Option<CancellationToken>>,
+    /// The accounts workers were started for, in order.
+    pub accounts: Mutex<Vec<Option<AccountId>>>,
+    current: Mutex<HashMap<Option<AccountId>, CancellationToken>>,
 }
 
 impl Fake {
@@ -47,7 +52,8 @@ impl Fake {
             write_bytes: AtomicUsize::new(5),
             write_on_save: std::sync::atomic::AtomicBool::new(false),
             root: Mutex::new(None),
-            current: Mutex::new(None),
+            accounts: Mutex::new(Vec::new()),
+            current: Mutex::new(HashMap::new()),
         })
     }
 
@@ -55,11 +61,26 @@ impl Fake {
         Arc::new(FakeLauncher(Arc::clone(self)))
     }
 
-    /// The running worker dies (its pipes close).
+    /// The running workers die (their pipes close).
     pub fn crash(&self) {
-        if let Some(t) = self.current.lock().unwrap().take() {
+        for (_, t) in self.current.lock().unwrap().drain() {
             t.cancel();
         }
+    }
+
+    /// The worker of one account dies.
+    pub fn crash_of(&self, account: AccountId) {
+        if let Some(t) = self.current.lock().unwrap().remove(&Some(account)) {
+            t.cancel();
+        }
+    }
+
+    /// Whether the last worker started for this account still runs.
+    pub fn runs(&self, account: AccountId) -> bool {
+        let current = self.current.lock().unwrap();
+        current
+            .get(&Some(account))
+            .is_some_and(|t| !t.is_cancelled())
     }
 
     pub fn kinds(&self) -> Vec<String> {
@@ -92,22 +113,24 @@ impl Drop for Guard {
 }
 
 impl Launcher for FakeLauncher {
-    fn launch(&self) -> BoxFuture<'_, io::Result<Launched>> {
+    fn launch(&self, account: Option<AccountId>) -> BoxFuture<'_, io::Result<Launched>> {
         Box::pin(async move {
             let fake = &self.0;
             fake.launches.fetch_add(1, Ordering::SeqCst);
+            fake.accounts.lock().unwrap().push(account);
             if fake.fail_launch.load(Ordering::SeqCst) {
                 return Err(io::Error::other("cannot start"));
             }
             let (srv_reader, wrk_writer) = tokio::io::duplex(1 << 20);
             let (wrk_reader, srv_writer) = tokio::io::duplex(1 << 20);
             let token = CancellationToken::new();
-            *fake.current.lock().unwrap() = Some(token.clone());
+            fake.current.lock().unwrap().insert(account, token.clone());
             tokio::spawn(run(Arc::clone(fake), wrk_reader, wrk_writer, token.clone()));
             Ok(Launched {
                 reader: Box::new(srv_reader),
                 writer: Box::new(srv_writer),
                 guard: Box::new(Guard(token)),
+                confined: true,
             })
         })
     }
@@ -184,6 +207,13 @@ where
                             vec![],
                         ));
                     }
+                } else if let Some(path) = m.body.strip_prefix(b"claim ") {
+                    let path = String::from_utf8_lossy(path);
+                    out.push(reply(
+                        "saved",
+                        json!({"room": "unknown", "path": path, "size": 5}),
+                        vec![],
+                    ));
                 } else if m.body == b"kick" {
                     out.push(reply(
                         "close_peer",

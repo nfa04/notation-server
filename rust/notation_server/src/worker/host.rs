@@ -1,10 +1,14 @@
-//! The supervisor of the host worker and the registry of the rooms it hosts.
+//! The supervisor of one account's host worker and the registry of the rooms it hosts.
 //!
-//! One worker process serves every transparent room. [`Workers`] starts it when the first room needs
-//! it, checks its `hello` (the edit-format version must equal the server's), restarts it with a
-//! growing delay when it dies, and gives up for a while when it keeps dying. Peers (WebSockets that
-//! the server has admitted) join a room through [`Workers::join`]; their frames reach the worker
+//! Every account has a worker process of its own, which can reach only that account's files (see
+//! [`super::sandbox`]); [`super::pool::Workers`] keeps one [`Supervisor`] for each. A supervisor
+//! starts its worker when the first room needs it, checks its `hello` (the edit-format version must
+//! equal the server's), restarts it with a growing delay when it dies, gives up for a while when it
+//! keeps dying, and lets it exit when no room was open for a while. Peers (WebSockets that the
+//! server has admitted) join a room through [`Supervisor::join`]; their frames reach the worker
 //! only through a [`PeerSession`], which exists only for an admitted peer.
+//!
+//! What a worker says is believed only about its own account.
 //!
 //! When the worker dies, every peer is closed with 1013 and the rooms are forgotten; the clients
 //! reconnect, and the first of them opens the room again on the restarted worker from the file the
@@ -17,12 +21,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::codec::{self, DEFAULT_MAX_FRAME_BYTES, Message, Read};
 use super::launch::{BoxFuture, Launched, Launcher};
+use super::pool::Shared;
 use crate::ids::{AccountId, StorePath, hex, random_bytes};
 
 /// Tuning of the supervisor (tests shorten the times).
@@ -46,6 +51,10 @@ pub struct WorkerConfig {
     pub max_frame: usize,
     /// Messages waiting to be written to the worker.
     pub queue_to_worker: usize,
+    /// Rooms open at once, of all accounts together.
+    pub max_rooms: usize,
+    /// A worker without a room for this long is told to exit.
+    pub idle_after: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -62,6 +71,8 @@ impl Default for WorkerConfig {
             stable_after: Duration::from_secs(60),
             max_frame: DEFAULT_MAX_FRAME_BYTES,
             queue_to_worker: 1024,
+            max_rooms: 64,
+            idle_after: Duration::from_secs(60),
         }
     }
 }
@@ -177,6 +188,8 @@ struct Room {
     peers: HashMap<String, PeerSlot>,
     #[allow(dead_code)]
     backup: Option<Arc<BackupFile>>,
+    /// Its place among the rooms the server may have open (given back when the room is dropped).
+    _place: OwnedSemaphorePermit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,10 +198,6 @@ enum Phase {
     Idle,
     Ready,
     Down,
-    /// The worker's edit format differs: never used (until the server restarts).
-    Refused,
-    /// No worker binary configured.
-    Off,
 }
 
 struct State {
@@ -202,29 +211,19 @@ struct State {
     stopping: bool,
     rooms: HashMap<String, Room>,
     pending_closed: HashMap<String, Vec<tokio::sync::oneshot::Sender<()>>>,
-    /// What the worker said in its last `hello`.
-    worker_version: Option<String>,
-    worker_edit_format: Option<u64>,
+    /// Ends the running worker when cancelled (its process is killed).
+    dead: Option<CancellationToken>,
+    /// When a room was last asked for or closed.
+    last_used: Instant,
 }
 
-/// What the admin API shows of the worker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkerStatus {
-    /// `not_configured`, `idle`, `ready`, `down` or `refused`.
-    pub state: &'static str,
-    pub usable: bool,
-    /// Crashed too often and waiting before the next try.
-    pub benched: bool,
-    pub worker_version: Option<String>,
-    pub edit_format_version: Option<u64>,
-    /// Why no room can be offered, when none can.
-    pub reason: Option<&'static str>,
-}
-
-pub struct Workers {
+/// The worker of one account (of none for the probe that only learns the worker's version).
+pub(super) struct Supervisor {
+    account: Option<AccountId>,
     cfg: WorkerConfig,
-    launcher: Option<Arc<dyn Launcher>>,
+    launcher: Arc<dyn Launcher>,
     saved: SavedFn,
+    shared: Arc<Shared>,
     state: Mutex<State>,
     start_lock: tokio::sync::Mutex<()>,
 }
@@ -299,24 +298,22 @@ fn tell_close(slot: &PeerSlot, code: u16, reason: &'static str) {
     }
 }
 
-impl Workers {
-    /// A supervisor that starts workers with `launcher`; None means no worker is configured.
-    pub fn new(
+impl Supervisor {
+    pub(super) fn new(
+        account: Option<AccountId>,
         cfg: WorkerConfig,
-        launcher: Option<Arc<dyn Launcher>>,
+        launcher: Arc<dyn Launcher>,
         saved: SavedFn,
+        shared: Arc<Shared>,
     ) -> Arc<Self> {
-        let phase = if launcher.is_some() {
-            Phase::Idle
-        } else {
-            Phase::Off
-        };
         Arc::new(Self {
+            account,
             cfg,
             launcher,
             saved,
+            shared,
             state: Mutex::new(State {
-                phase,
+                phase: Phase::Idle,
                 generation: 0,
                 control_tx: None,
                 frame_tx: None,
@@ -326,104 +323,68 @@ impl Workers {
                 stopping: false,
                 rooms: HashMap::new(),
                 pending_closed: HashMap::new(),
-                worker_version: None,
-                worker_edit_format: None,
+                dead: None,
+                last_used: Instant::now(),
             }),
             start_lock: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// Whether a room could be offered now or soon: a worker is configured, not refused for its
-    /// version and not benched for crashing. (This is what `/api/info` advertises.)
-    pub fn availability(&self) -> Result<(), Unavailable> {
+    /// Whether this account's worker is usable now or soon (it is not benched for crashing).
+    pub(super) fn availability(&self) -> Result<(), Unavailable> {
         let s = lock_state(&self.state);
         if s.stopping {
             return Err(Unavailable::Restarting);
         }
-        match s.phase {
-            Phase::Off => Err(Unavailable::NotConfigured),
-            Phase::Refused => Err(Unavailable::VersionMismatch),
-            Phase::Idle | Phase::Ready => Ok(()),
-            Phase::Down => {
-                let benched = s.crashes >= self.cfg.max_crashes
-                    && s.retry_at.is_some_and(|t| t > Instant::now());
-                if benched {
-                    Err(Unavailable::CrashedTooOften)
-                } else {
-                    Ok(())
-                }
-            }
+        let benched = s.phase == Phase::Down
+            && s.crashes >= self.cfg.max_crashes
+            && s.retry_at.is_some_and(|t| t > Instant::now());
+        if benched {
+            Err(Unavailable::CrashedTooOften)
+        } else {
+            Ok(())
         }
     }
 
-    pub fn usable(&self) -> bool {
-        self.availability().is_ok()
+    pub(super) fn is_ready(&self) -> bool {
+        lock_state(&self.state).phase == Phase::Ready
     }
 
-    /// A snapshot for the admin API.
-    pub fn status(&self) -> WorkerStatus {
-        let availability = self.availability();
-        let s = lock_state(&self.state);
-        let state = match s.phase {
-            Phase::Off => "not_configured",
-            Phase::Idle => "idle",
-            Phase::Ready => "ready",
-            Phase::Down => "down",
-            Phase::Refused => "refused",
-        };
-        WorkerStatus {
-            state,
-            usable: availability.is_ok(),
-            benched: availability == Err(Unavailable::CrashedTooOften),
-            worker_version: s.worker_version.clone(),
-            edit_format_version: s.worker_edit_format,
-            reason: availability.err().map(Unavailable::message),
-        }
-    }
-
-    /// Starts the worker now (so its version is known before the first room), if one is configured.
-    pub async fn warm_up(self: &Arc<Self>) {
-        if let Err(e) = self.ensure_ready().await {
-            tracing::warn!(reason = ?e, "the host worker is not usable");
-        }
+    pub(super) fn is_down(&self) -> bool {
+        lock_state(&self.state).phase == Phase::Down
     }
 
     /// Whether a room is open (or opening, or closing) for exactly this note.
-    pub fn is_open(&self, account: AccountId, path: &StorePath) -> bool {
+    pub(super) fn is_open(&self, path: &StorePath) -> bool {
         let s = lock_state(&self.state);
-        s.rooms
-            .values()
-            .any(|r| r.account == account && r.path == *path)
+        s.rooms.values().any(|r| r.path == *path)
     }
 
     /// Whether a room is open for this note or for any note below it (if `path` is a directory).
-    pub fn is_open_within(&self, account: AccountId, path: &StorePath) -> bool {
+    pub(super) fn is_open_within(&self, path: &StorePath) -> bool {
         let s = lock_state(&self.state);
-        s.rooms
-            .values()
-            .any(|r| r.account == account && path.contains(&r.path))
+        s.rooms.values().any(|r| path.contains(&r.path))
     }
 
-    pub fn room_count(&self) -> usize {
+    pub(super) fn room_count(&self) -> usize {
         lock_state(&self.state).rooms.len()
     }
 
-    pub fn peer_count(&self, account: AccountId, path: &StorePath) -> usize {
-        let id = room_id(account, path);
-        lock_state(&self.state)
-            .rooms
-            .get(&id)
+    pub(super) fn peer_count(&self, path: &StorePath) -> usize {
+        let s = lock_state(&self.state);
+        s.rooms
+            .values()
+            .find(|r| r.path == *path)
             .map_or(0, |r| r.peers.len())
     }
 
     fn check(&self) -> Result<Option<(mpsc::Sender<Message>, u64)>, Unavailable> {
-        let s = lock_state(&self.state);
+        let mut s = lock_state(&self.state);
         if s.stopping {
             return Err(Unavailable::Restarting);
         }
+        s.last_used = Instant::now();
         match s.phase {
-            Phase::Off => Err(Unavailable::NotConfigured),
-            Phase::Refused => Err(Unavailable::VersionMismatch),
             Phase::Ready => match &s.control_tx {
                 Some(tx) => Ok(Some((tx.clone(), s.generation))),
                 None => Err(Unavailable::Restarting),
@@ -442,7 +403,9 @@ impl Workers {
         }
     }
 
-    async fn ensure_ready(self: &Arc<Self>) -> Result<(mpsc::Sender<Message>, u64), Unavailable> {
+    pub(super) async fn ensure_ready(
+        self: &Arc<Self>,
+    ) -> Result<(mpsc::Sender<Message>, u64), Unavailable> {
         if let Some(ready) = self.check()? {
             return Ok(ready);
         }
@@ -450,6 +413,9 @@ impl Workers {
         if let Some(ready) = self.check()? {
             return Ok(ready);
         }
+        // (a few starts at a time: many accounts coming back at once must not make each other late)
+        let _turn = self.shared.start_turn().await;
+        self.shared.availability()?;
         self.start().await
     }
 
@@ -475,22 +441,22 @@ impl Workers {
         s.phase = Phase::Down;
         s.control_tx = None;
         s.frame_tx = None;
+        s.dead = None;
     }
 
     async fn start(self: &Arc<Self>) -> Result<(mpsc::Sender<Message>, u64), Unavailable> {
-        let Some(launcher) = &self.launcher else {
-            return Err(Unavailable::NotConfigured);
-        };
         let failed = |this: &Self| {
             let mut s = lock_state(&this.state);
             this.mark_down(&mut s);
+            this.shared.start_failed(&this.cfg);
             Unavailable::StartFailed
         };
         let Ok(Launched {
             mut reader,
             writer,
             guard,
-        }) = launcher.launch().await
+            confined,
+        }) = self.launcher.launch(self.account).await
         else {
             tracing::error!("the host worker could not be launched");
             return Err(failed(self.as_ref()));
@@ -509,24 +475,27 @@ impl Workers {
             return Err(failed(self.as_ref()));
         };
         let theirs = hello.number("edit_format_version");
-        {
-            let mut s = lock_state(&self.state);
-            s.worker_edit_format = theirs;
-            s.worker_version = hello.str("worker_version").map(str::to_owned);
-        }
-        if theirs != Some(u64::from(self.cfg.edit_format_version)) {
+        let matches = theirs == Some(u64::from(self.cfg.edit_format_version));
+        let version = hello.str("worker_version").map(str::to_owned);
+        self.shared.said_hello(version, theirs, confined, matches);
+        if !matches {
             tracing::error!(
                 worker = ?theirs,
                 server = self.cfg.edit_format_version,
                 "the host worker's edit format differs from the server's: it is not used"
             );
-            lock_state(&self.state).phase = Phase::Refused;
             return Err(Unavailable::VersionMismatch);
         }
         let (control_tx, control_rx) = mpsc::channel::<Message>(self.cfg.queue_to_worker.max(1024));
         let (frame_tx, frame_rx) = mpsc::channel::<Message>(256);
+        let dead = CancellationToken::new();
         let generation = {
             let mut s = lock_state(&self.state);
+            if s.stopping {
+                return Err(Unavailable::Restarting);
+            }
+            s.dead = Some(dead.clone());
+            s.last_used = Instant::now();
             s.generation += 1;
             s.phase = Phase::Ready;
             s.control_tx = Some(control_tx.clone());
@@ -544,10 +513,46 @@ impl Workers {
             Vec::new(),
         );
         post(control_tx.clone(), vec![greeting]);
-        let dead = CancellationToken::new();
         tokio::spawn(write_loop(control_rx, frame_rx, writer, dead.clone()));
+        tokio::spawn(Arc::clone(self).idle_loop(generation, dead.clone()));
         tokio::spawn(Arc::clone(self).read_loop(reader, guard, generation, dead));
         Ok((control_tx, generation))
+    }
+
+    /// Lets the worker exit once it had no room for `idle_after`. That is no crash: the next room
+    /// starts a worker again.
+    async fn idle_loop(self: Arc<Self>, generation: u64, dead: CancellationToken) {
+        let tick = (self.cfg.idle_after / 4).max(Duration::from_millis(10));
+        loop {
+            tokio::select! {
+                () = dead.cancelled() => return,
+                () = tokio::time::sleep(tick) => {}
+            }
+            let tx = {
+                let mut s = lock_state(&self.state);
+                if s.generation != generation || s.phase != Phase::Ready || s.stopping {
+                    return;
+                }
+                let busy = !s.rooms.is_empty() || !s.pending_closed.is_empty();
+                if busy || s.last_used.elapsed() < self.cfg.idle_after {
+                    continue;
+                }
+                s.phase = Phase::Idle;
+                s.crashes = 0;
+                s.ready_since = None;
+                s.frame_tx = None;
+                s.dead = None;
+                s.control_tx.take()
+            };
+            if let Some(tx) = tx {
+                post(tx, vec![Message::new("shutdown", json!({}), Vec::new())]);
+            }
+            tokio::select! {
+                () = dead.cancelled() => {}
+                () = tokio::time::sleep(Duration::from_secs(10)) => dead.cancel(),
+            }
+            return;
+        }
     }
 
     async fn read_loop(
@@ -613,7 +618,13 @@ impl Workers {
                         .map(|r| (r.account, r.path.clone(), r.backup.clone()))
                 };
                 let located = found.or_else(|| {
+                    // (a room that was let go of already: the path names the note, but a worker
+                    // is not believed about the files of any account but its own)
                     let (account, path) = locate(m.str("path")?)?;
+                    if Some(account) != self.account {
+                        tracing::warn!("a host worker reported a note that is not its account's");
+                        return None;
+                    }
                     Some((account, path, None))
                 });
                 if let Some((account, path, backup)) = located {
@@ -689,6 +700,7 @@ impl Workers {
                 let _ = w.send(());
             }
         }
+        s.last_used = Instant::now();
         if let Some(r) = s.rooms.remove(room) {
             for slot in r.peers.values() {
                 tell_close(slot, 1013, "room closed");
@@ -772,8 +784,9 @@ impl Workers {
             s.phase = Phase::Idle;
             s.control_tx = None;
             s.frame_tx = None;
+            s.dead = None;
         } else {
-            tracing::error!("the host worker exited; its rooms are closed");
+            tracing::error!("a host worker exited; its rooms are closed");
             self.mark_down(&mut s);
         }
         for waiters in std::mem::take(&mut s.pending_closed).into_values() {
@@ -792,18 +805,14 @@ impl Workers {
         }
     }
 
-    /// Force-closes all active rooms of a deleted account without saving them to disk, waiting
-    /// briefly for the worker to acknowledge `room_closed` so subsequent directory removal does not
-    /// race with a final save.
-    pub async fn drop_account_rooms(&self, account: AccountId) {
+    /// The account is deleted: force-closes its rooms without saving them to disk, waits briefly
+    /// for the worker to acknowledge `room_closed`, then ends the worker for good, so that nothing
+    /// is written any more when the directory is removed.
+    pub(super) async fn drop_account(&self) {
         let (tx, closed_waiters, room_ids) = {
             let mut s = lock_state(&self.state);
-            let ids: Vec<String> = s
-                .rooms
-                .iter()
-                .filter(|(_, r)| r.account == account)
-                .map(|(id, _)| id.clone())
-                .collect();
+            s.stopping = true;
+            let ids: Vec<String> = s.rooms.keys().cloned().collect();
             let mut waiters = Vec::with_capacity(ids.len());
             for id in &ids {
                 if let Some(r) = s.rooms.remove(id) {
@@ -819,14 +828,18 @@ impl Workers {
             (s.control_tx.clone(), waiters, ids)
         };
         if let Some(tx) = tx {
-            for id in room_ids {
-                let msg = Message::new(
-                    "close_room",
-                    json!({ "room": id, "discard": true }),
-                    Vec::new(),
-                );
-                let _ = tx.send(msg).await;
-            }
+            // (a worker that reads nothing any more must not hold up the deletion)
+            let _ = timeout(Duration::from_secs(2), async {
+                for id in room_ids {
+                    let msg = Message::new(
+                        "close_room",
+                        json!({ "room": id, "discard": true }),
+                        Vec::new(),
+                    );
+                    let _ = tx.send(msg).await;
+                }
+            })
+            .await;
         }
         if !closed_waiters.is_empty() {
             let _ = timeout(Duration::from_secs(2), async {
@@ -836,10 +849,18 @@ impl Workers {
             })
             .await;
         }
+        let dead = lock_state(&self.state).dead.take();
+        if let Some(dead) = dead {
+            dead.cancel();
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end && self.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     /// Asks the worker to write every room and exit, and waits a little for it.
-    pub async fn shutdown(&self) {
+    pub(super) async fn shutdown(&self) {
         let tx = {
             let mut s = lock_state(&self.state);
             s.stopping = true;
@@ -859,7 +880,7 @@ impl Workers {
 
     /// Takes a place in the room of this note, opening the room on the worker if this is the first.
     /// The caller has authenticated the peer and checked its access to `req.path`.
-    pub async fn join(self: &Arc<Self>, req: JoinRequest) -> Result<PeerSession, JoinError> {
+    pub(super) async fn join(self: &Arc<Self>, req: JoinRequest) -> Result<PeerSession, JoinError> {
         let mut backup = req.backup;
         let relative = format!("{}/{}", req.account, req.path);
         if relative.len() > 1024 {
@@ -883,11 +904,14 @@ impl Workers {
             }
             let role = {
                 let mut s = lock_state(&self.state);
-                if s.generation != generation || s.phase != Phase::Ready {
+                if s.generation != generation || s.phase != Phase::Ready || s.stopping {
                     Role::Restarted
                 } else {
                     match s.rooms.get_mut(&room) {
                         None => {
+                            let Some(place) = self.shared.room_place() else {
+                                return Err(JoinError::Busy);
+                            };
                             let (state, rx) = watch::channel(RoomState::Opening);
                             let mut peers = HashMap::new();
                             peers.insert(peer.clone(), slot);
@@ -899,6 +923,7 @@ impl Workers {
                                     state,
                                     peers,
                                     backup: backup.take(),
+                                    _place: place,
                                 },
                             );
                             Role::Opener(rx)
@@ -1099,7 +1124,7 @@ async fn write_loop(
 /// An admitted peer's place in a room. Frames go to the worker through it; dropping it leaves the
 /// room (the last peer leaving closes the room on the worker, which then writes the note).
 pub struct PeerSession {
-    host: Arc<Workers>,
+    host: Arc<Supervisor>,
     room: String,
     peer: String,
     generation: u64,

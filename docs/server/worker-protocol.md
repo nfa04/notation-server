@@ -14,7 +14,7 @@ host_worker --root <store dir> [--max-frame-bytes N] [--max-rooms N]
 host_worker --version
 ```
 
-`--root` (or `NOTATION_WORKER_ROOT`) is the only place the worker reads or writes. Every `path` the server names is relative to it.
+`--root` (or `NOTATION_WORKER_ROOT`) is the only place the worker reads or writes. Every `path` the server names is relative to it. The server starts one worker for each account with a room open; the kernel lets it reach only `<root>/<account>` (see security.md, "What the worker can touch"), so the worker must not need any other file at run time beyond its program and the system's libraries.
 
 ## Framing
 
@@ -86,7 +86,7 @@ ink readings, sounds, properties, study data) is read and written back as it was
 ## Crash isolation
 
 Each room runs in a zone of its own: an error nobody catches inside a room ends that room (`room_crashed`), not the worker. An
-exception while handling a message for a room ends that room the same way. A killed worker process is the server's to restart; rooms
+exception while handling a message for a room ends that room the same way. A killed worker process (it takes only its own account's rooms with it) is the server's to restart; rooms
 are then opened again from the stored files.
 
 ## Not done yet

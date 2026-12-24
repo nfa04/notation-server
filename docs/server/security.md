@@ -153,15 +153,31 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
   made; a client cannot name another peer or room. The room is keyed by the token's account and
   the `StorePath`-checked path, so another account's note is unreachable (404/400); v1 admits no
   one but the owner's devices.
-- **What the worker can touch.** It is a child process of the server, the same unprivileged user,
-  started with an empty environment (only `PATH`, `TMPDIR`), `--root DATA_DIR/store` and that as
-  its working directory, killed when the server exits (`kill_on_drop`). It reads and writes only
-  the paths the server names (`<account_id>/<path>`, validated by `StorePath`; the worker also
-  refuses paths that leave its root through a symlink). It can, in principle, read any account's
-  files under the store root, so treat it as part of the trusted server; it has no database
-  access, no tokens and no network role. `server_secret` is outside its root. Its memory and CPU
+- **What the worker can touch.** Every account with a room open has a worker process of its own
+  (it exits a minute after the account's last room closed). It is a child process of the server,
+  the same unprivileged user, started with an empty environment (only `PATH`, `TMPDIR`), `--root
+  DATA_DIR/store` and that as its working directory, killed when the server exits
+  (`kill_on_drop`). It reads and writes only the paths the server names (`<account_id>/<path>`,
+  validated by `StorePath`; the worker also refuses paths that leave its root through a symlink).
+  The kernel holds it to that (Landlock, `worker/sandbox.rs`): whatever code a worker runs, it can
+  open, list and change files only in `DATA_DIR/store/<its account>`, and read its program, the
+  system's libraries and time zones. Refused are the other accounts' files, `server_secret`, the
+  blind rooms and `/proc` (the server's environment), and making symbolic links anywhere. The
+  server also ignores what a worker says about a note of another account. So a worker taken over by
+  a crafted note or message has that one account's notes (all of them, not only the open one) and
+  the secrets of its open rooms. It has no database access and no tokens.
+- **What the sandbox does not do.** It limits files, not the network, signals to processes of the
+  same user, memory or CPU. A worker can ask for the size and times of a file whose exact path it
+  knows and change its mode. Linux before 6.2 cannot refuse emptying (`truncate`) a file whose exact
+  path is known. **Without Landlock** (Linux before 5.13, a kernel without it, a container profile
+  that forbids it) the accounts still have separate processes, but each could read every account's
+  files: the server logs a warning at each start of a worker and `/api/admin/stats` says
+  `"confined": false`. `HOST_WORKER_SANDBOX=require` starts no worker then: joining answers 503
+  and, after 5 failed starts, rooms fall back to blind mode. `notation-server check-worker` tells
+  which it is.
+- **Limits.** A worker's memory and CPU
   caps are the container's or the service manager's (`MemoryMax=`, `--memory`); the server limits
-  rooms (`HOST_WORKER_MAX_ROOMS`), peers per room (8) and frame sizes. Its stderr goes to the
+  rooms (`HOST_WORKER_MAX_ROOMS`, of all accounts together), peers per room (8) and frame sizes. Its stderr goes to the
   server's stderr: the worker logs no note content (keep it that way when changing it).
 - **Secrets.** `server_secret` (`DATA_DIR/server_secret`, 32 random bytes, mode 0600, created on
   first start; the server warns when it is readable by others) never leaves the server. A room's
@@ -174,8 +190,9 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
   that differs is refused (it is never used again until the server restarts) and `/api/room/...`
   answers 503 `host_unavailable`. `GET /api/room-invite` falls back to blind mode (`/api/blind-room/...`)
   and surfaces `blind_fallback` in `/api/admin/stats` so the admin is notified.
-- **Crashes.** A dead worker closes every peer with 1013; it restarts with a growing delay and is
-  benched for 5 minutes after 5 crashes in a row. A room whose write cannot be accounted (over
+- **Crashes.** A dead worker closes the peers of its account with 1013; it restarts with a growing
+  delay and is benched for 5 minutes after 5 crashes in a row. Other accounts notice nothing. Only
+  a worker that does not even start counts for all of them. A room whose write cannot be accounted (over
   the quota) is ended.
 - **Store consistency.** While a room is open, store writes, deletes and moves of that note (or a
   directory around it) answer 409 `room_open`, so a store write cannot silently be overwritten by

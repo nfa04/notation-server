@@ -35,6 +35,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+
 [dev-dependencies]
 futures-util = { version = "0.3", features = ["sink"] }
 hyper = { version = "1", features = ["server", "http1"] }
