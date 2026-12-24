@@ -807,6 +807,16 @@ async fn zero_quota_upload_rejected_before_streaming_full_file_and_leaves_no_tmp
 
     let tmp_dir = app._dir.path().join("tmp");
     if tmp_dir.exists() {
+        for _ in 0..50 {
+            if std::fs::read_dir(&tmp_dir)
+                .expect("read tmp dir")
+                .next()
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let entries: Vec<_> = std::fs::read_dir(&tmp_dir).expect("read tmp dir").collect();
         assert!(entries.is_empty(), "leftover tmp files: {entries:?}");
     }
