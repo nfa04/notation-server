@@ -175,7 +175,8 @@ where
         match m.kind() {
             "open_room" => {
                 let path = m.str("path").unwrap_or("").to_owned();
-                if path.contains("bad") {
+                // (the note's path only: the account id before it is random and can have a "bad" in it)
+                if path.split_once('/').is_some_and(|(_, p)| p.contains("bad")) {
                     out.push(reply(
                         "error",
                         json!({"code": "bad_note", "message": "no", "room": room}),
