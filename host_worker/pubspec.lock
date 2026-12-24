@@ -261,8 +261,8 @@ packages:
     dependency: "direct main"
     description:
       path: "packages/notation_content"
-      ref: fe953a06f287a67731a389d1bdc0b3f20a0d512a
-      resolved-ref: fe953a06f287a67731a389d1bdc0b3f20a0d512a
+      ref: aea426b7f33b5b84c30da0448923eb86510773c9
+      resolved-ref: aea426b7f33b5b84c30da0448923eb86510773c9
       url: "https://github.com/nfa04/notation.git"
     source: git
     version: "0.0.0"
