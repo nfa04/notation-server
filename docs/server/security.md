@@ -162,12 +162,15 @@ notes and every live edit. Blind accounts never reach this code: `/api/room/...`
   The kernel holds it to that (Landlock, `worker/sandbox.rs`): whatever code a worker runs, it can
   open, list and change files only in `DATA_DIR/store/<its account>`, and read its program, the
   system's libraries and time zones. Refused are the other accounts' files, `server_secret`, the
-  blind rooms and `/proc` (the server's environment), and making symbolic links anywhere. The
+  blind rooms, the server's environment, memory and open files, and making symbolic links
+  anywhere. (`/proc` can be read, not listed: programs need `/proc/self/maps` to start; Landlock
+  itself forbids looking into processes outside of the sandbox.) The
   server also ignores what a worker says about a note of another account. So a worker taken over by
   a crafted note or message has that one account's notes (all of them, not only the open one) and
   the secrets of its open rooms. It has no database access and no tokens.
 - **What the sandbox does not do.** It limits files, not the network, signals to processes of the
-  same user, memory or CPU. A worker can ask for the size and times of a file whose exact path it
+  same user, memory or CPU. The command lines of other processes can be read by who guesses their
+  number (the server puts no secret there). A worker can ask for the size and times of a file whose exact path it
   knows and change its mode. Linux before 6.2 cannot refuse emptying (`truncate`) a file whose exact
   path is known. **Without Landlock** (Linux before 5.13, a kernel without it, a container profile
   that forbids it) the accounts still have separate processes, but each could read every account's

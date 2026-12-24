@@ -67,11 +67,18 @@ async fn only_the_files_of_the_own_account_can_be_read() {
     let (own, other) = (s.own.join("note"), s.other.join("note"));
     let secret = s.data.join("server_secret");
     assert!(runs(&s, "/usr/bin/cat", &[&own]).await);
+    // (this process stands for the server)
+    let server = PathBuf::from(format!("/proc/{}", std::process::id()));
+    let environment = server.join("environ");
+    let memory = server.join("maps");
+    let through = server.join("root").join(other.strip_prefix("/").unwrap());
     for p in [
         other.as_path(),
         secret.as_path(),
         Path::new("/etc/passwd"),
-        Path::new("/proc/self/environ"),
+        environment.as_path(),
+        memory.as_path(),
+        through.as_path(),
     ] {
         assert!(cat(p), "{} is readable without the sandbox", p.display());
         assert!(!runs(&s, "/usr/bin/cat", &[p]).await, "{}", p.display());
@@ -79,6 +86,10 @@ async fn only_the_files_of_the_own_account_can_be_read() {
     assert!(runs(&s, "/usr/bin/ls", &[&s.own]).await);
     assert!(!runs(&s, "/usr/bin/ls", &[&s.other]).await);
     assert!(!runs(&s, "/usr/bin/ls", &[&s.data.join("store")]).await);
+    // of the processes it sees itself (programs need that to start)
+    assert!(runs(&s, "/usr/bin/cat", &[Path::new("/proc/self/maps")]).await);
+    assert!(!runs(&s, "/usr/bin/ls", &[Path::new("/proc")]).await);
+    assert!(!runs(&s, "/usr/bin/ls", &[&server.join("fd")]).await);
 }
 
 #[tokio::test]

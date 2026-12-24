@@ -1,10 +1,15 @@
 //! What a host worker may reach on the disk, enforced by the kernel (Landlock, Linux 5.13 on).
 //!
 //! A worker gets the directory of its own account, and to read what its program needs to run (its
-//! libraries, the time zones, the processor's description). Everything else is refused by the
-//! kernel, whatever code the worker runs: the other accounts' files, `server_secret`, the blind
-//! rooms, `/proc` (the environment of the server has the database password). It can make files and
+//! libraries, the time zones). Everything else is refused by the kernel, whatever code the worker
+//! runs: the other accounts' files, `server_secret`, the blind rooms. It can make files and
 //! directories in its account's directory, but no symbolic links, which the server might follow.
+//!
+//! `/proc` can be read but not listed: a program finds the bounds of its stack in
+//! `/proc/self/maps`, and a rule for that one file cannot be made before the process exists. What
+//! matters there stays closed all the same, because Landlock also forbids looking into processes
+//! outside of the sandbox: the environment of the server (it has the database password), its
+//! memory and its open files.
 //!
 //! Landlock binds the thread that asks for it and every process started from that thread, for good.
 //! So a worker is started from a thread made for it, which ends right after: the server itself stays
@@ -22,7 +27,6 @@ const SYSTEM: &[&str] = &[
     "/etc/ld.so.cache",
     "/etc/localtime",
     "/usr/share/zoneinfo",
-    "/proc/cpuinfo",
     "/sys/devices/system/cpu",
     "/dev/null",
     "/dev/urandom",
@@ -35,6 +39,8 @@ pub struct Reach {
     pub read: Vec<PathBuf>,
     /// To read and to change.
     pub write: Vec<PathBuf>,
+    /// To read only by whoever knows the exact path: directories cannot be listed.
+    pub unlisted: Vec<PathBuf>,
 }
 
 impl Reach {
@@ -61,6 +67,7 @@ impl Reach {
         Ok(Self {
             read,
             write: Vec::new(),
+            unlisted: vec![PathBuf::from("/proc")],
         })
     }
 }
@@ -108,7 +115,11 @@ fn confine_this_thread(reach: &Reach) -> io::Result<bool> {
         .map_err(io::Error::other)?
         .create()
         .map_err(io::Error::other)?;
-    let given = [(&reach.read, look), (&reach.write, change)];
+    let given = [
+        (&reach.read, look),
+        (&reach.write, change),
+        (&reach.unlisted, AccessFs::ReadFile.into()),
+    ];
     for (paths, rights) in given {
         for path in paths {
             let rights = if path.is_dir() {
@@ -149,7 +160,7 @@ pub async fn works_here() -> io::Result<bool> {
         Ok(()) => {
             let reach = Reach {
                 read: vec![own.clone()],
-                write: Vec::new(),
+                ..Reach::default()
             };
             confined(reach, move |enforced| {
                 let refused = std::fs::read(other.join("note"))
