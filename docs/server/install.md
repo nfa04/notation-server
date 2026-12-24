@@ -150,6 +150,6 @@ server. Plain sync works across any app version the file formats allow.
   (`HOST_WORKER_BIN` is set by the image; check the logs for the reason).
 - `docker compose run --rm notation-server check-worker` starts the host worker once and says whether
   the kernel confines it to the files of one account. That needs Linux 5.13 or newer with Landlock
-  (6.2 or newer is better) and a container runtime that allows it (Docker does by default). Without it
+  (6.2 or newer is better) and a container runtime that allows it (Docker does by default since 23.0). Without it
   rooms still work, with a warning in the log; set `HOST_WORKER_SANDBOX=require` in `.env` to refuse them.
 - Certificate not issued: ports 80/443 closed, or the DNS name does not point here yet.
