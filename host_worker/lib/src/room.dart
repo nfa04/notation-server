@@ -78,6 +78,7 @@ class HostRoom {
   late NoteData _note;
   ParsedNoteFile? _parsed;
   final Map<String, ({Uint8List bytes, String extension})> _images = {};
+  final Map<String, String> _imagePathToId = {};
 
   /// The PDF of the note (the first file of a note with several) and the other files, as the note's store blobs (the note file's `source.pdf`
   /// and `pdfs/<n>.pdf`) have them. They change when a guest replaces the PDF.
@@ -126,14 +127,18 @@ class HostRoom {
     final parsed = decodeNoteFile(bytes);
     _parsed = parsed;
     _note = parsed.note;
-    // Clear archive-supplied paths so Replica._readFile can never read arbitrary local files
-    // from the host worker's filesystem (e.g., server_secret or another account's store).
+    _images.addAll(parsed.images);
+    // Replace archive-supplied paths with synthetic in-memory keys so Replica._readFile
+    // can never read arbitrary local files from the host worker's filesystem.
     for (final list in _note.images.values) {
       for (var i = 0; i < list.length; i++) {
         final m = list[i];
+        final ext = _images[m.id]?.extension ?? 'png';
+        final memPath = 'mem:${m.id}.$ext';
+        _imagePathToId[memPath] = m.id;
         list[i] = ImageItem(
           id: m.id,
-          path: '',
+          path: memPath,
           position: m.position,
           size: m.size,
           author: m.author,
@@ -142,7 +147,6 @@ class HostRoom {
         );
       }
     }
-    _images.addAll(parsed.images);
     _pdf = parsed.pdf;
     _morePdfs = [...parsed.morePdfs];
   }
@@ -167,6 +171,11 @@ class HostRoom {
     return total;
   }
 
+  Uint8List? _readImage(String path) {
+    final id = _imagePathToId[path];
+    return id == null ? null : _images[id]?.bytes;
+  }
+
   void _start() {
     final invite = SessionInvite('ws://notation-server', config.secret);
     final binding = CollabBinding(
@@ -183,9 +192,11 @@ class HostRoom {
           return '';
         }
         _images[id] = (bytes: bytes, extension: ext);
-        // Never return a filesystem path (Replica._readFile reads non-empty paths synchronously).
-        return '';
+        final memPath = 'mem:$id.$ext';
+        _imagePathToId[memPath] = id;
+        return memPath;
       },
+      readImage: _readImage,
       onNoteField: (f, d) => Replica.applyNoteField(_note, f, d),
       pdf: _providePdf,
       onPages: _arrangePdf,

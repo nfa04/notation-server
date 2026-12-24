@@ -603,7 +603,8 @@ void main() {
 
     final room = driver.worker.room('crafted')!;
     for (final item in room.note.images.values.expand((list) => list)) {
-      expect(item.path, '', reason: 'HostRoom._load must clear archive-supplied ImageItem.path');
+      expect(item.path, startsWith('mem:'), reason: 'HostRoom._load must replace archive-supplied ImageItem.path with a synthetic mem: key');
+      expect(item.path, isNot(contains(secretFile.path)));
     }
 
     final ben = await join('Ben', room: 'crafted');
@@ -614,6 +615,54 @@ void main() {
       expect(_containsBytes(msg.body, secretBytes), isFalse, reason: 'guest frame leaked external file bytes');
     }
     expect(_containsBytes(room.encode(), secretBytes), isFalse, reason: 'encoded note leaked external file bytes');
+  });
+
+  test('in-memory note image bytes are served to joining guests without reading disk', () async {
+    final imgBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]);
+    final note = NoteData(id: 'n-img', title: 'With Image');
+    note.images[0] = [
+      ImageItem(
+        id: 'pic1',
+        path: '',
+        position: Offset.zero,
+        size: const Size(20, 20),
+      ),
+    ];
+    final encoded = encodeNoteFile(
+      NoteFileParts(
+        note,
+        images: {'pic1': imgBytes},
+        imageExtensions: {'pic1': 'png'},
+        createdAt: DateTime.utc(2026, 1, 1),
+        updatedAt: DateTime.utc(2026, 1, 2),
+      ),
+    );
+    noteFile('alice/with_image.notation').writeAsBytesSync(encoded);
+    final opened = await driver.open('with_image', 'alice/with_image.notation', invite.secret);
+    expect(opened.type, 'room_opened', reason: '${opened.header}');
+
+    final room = driver.worker.room('with_image')!;
+    expect(room.note.images[0]!.single.path, 'mem:pic1.png');
+
+    final received = <String, (Uint8List, String)>{};
+    final link = driver.join('with_image', 'GuestImg');
+    final welcomed = Completer<Welcome>();
+    final session = await CollabSession.join(
+      invite,
+      link,
+      name: 'GuestImg',
+      userId: uidOf(10),
+      onWelcome: welcomed.complete,
+      imageSaver: (id, bytes, ext) {
+        received[id] = (bytes, ext);
+        return 'guest:$id.$ext';
+      },
+    );
+    guests.add(Guest('GuestImg', link)..session = session);
+    final w = await welcomed.future.timeout(const Duration(seconds: 5));
+    expect(w.note.images[0]!.single.path, 'guest:pic1.png');
+    expect(received['pic1']?.$1, imgBytes);
+    expect(received['pic1']?.$2, 'png');
   });
 }
 

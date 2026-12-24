@@ -11,7 +11,7 @@ dependencies:
     git:
       url: https://github.com/nfa04/notation.git
       path: packages/notation_content
-      ref: main
+      ref: fe953a06f287a67731a389d1bdc0b3f20a0d512a
   path: ^1.9.1
 
 dev_dependencies:
