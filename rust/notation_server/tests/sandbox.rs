@@ -38,7 +38,14 @@ async fn runs(s: &Store, program: &str, args: &[&Path]) -> bool {
     let mut reach = Reach::of_program(bin, &s.data).unwrap();
     reach.write.push(s.own.clone());
     let mut cmd = Command::new(bin);
-    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    // (opened here: the confined thread may not open anything for writing outside the account)
+    let nowhere = std::fs::File::options()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    cmd.args(args)
+        .stdout(nowhere.try_clone().unwrap())
+        .stderr(nowhere);
     confined(reach, move |enforced| {
         assert!(enforced, "this kernel does not enforce Landlock");
         cmd.status()
