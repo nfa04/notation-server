@@ -57,6 +57,8 @@ fn request(account: AccountId, create: bool) -> JoinRequest {
         host_uid: "server:test".into(),
         max_peers: 8,
         queue: 64,
+        max_bytes: None,
+        backup: None,
     }
 }
 

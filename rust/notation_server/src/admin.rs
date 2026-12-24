@@ -372,16 +372,15 @@ pub struct Deleted {
     pub files_removed: bool,
 }
 
-/// Deletes an account: its rows (devices, keybag and file metadata go with it) in one
-/// transaction, then its files on disk. `confirm` must be the account's username. Refuses the
+/// Deletes an account's database rows (devices, keybag and file metadata go with it) and writes
+/// the audit entry in one transaction. `confirm` must be the account's username. Refuses the
 /// admin's own account (`self_protected`) and the last enabled admin (`last_admin`).
-pub async fn delete_account(
+pub async fn delete_account_rows(
     db: &PgPool,
-    store_dir: &Path,
     actor: AccountId,
     target: Uuid,
     confirm: Option<&str>,
-) -> Result<Deleted, ApiError> {
+) -> Result<(), ApiError> {
     let mut tx = db.begin().await?;
     let (found, enabled_admins) = lock_for_change(&mut tx, target).await?;
     let Some(Locked {
@@ -418,6 +417,11 @@ pub async fn delete_account(
     )
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Removes an account's stored files and blind room snapshots on disk.
+pub async fn remove_account_files(store_dir: &Path, target: Uuid) -> Deleted {
     let account_str = AccountId::from_uuid(target).to_string();
     let dir = store_dir.join(&account_str);
     let files_removed = match tokio::fs::remove_dir_all(&dir).await {
@@ -438,7 +442,21 @@ pub async fn delete_account(
             }
         }
     }
-    Ok(Deleted { files_removed })
+    Deleted { files_removed }
+}
+
+/// Deletes an account: its rows (devices, keybag and file metadata go with it) in one
+/// transaction, then its files on disk. `confirm` must be the account's username. Refuses the
+/// admin's own account (`self_protected`) and the last enabled admin (`last_admin`).
+pub async fn delete_account(
+    db: &PgPool,
+    store_dir: &Path,
+    actor: AccountId,
+    target: Uuid,
+    confirm: Option<&str>,
+) -> Result<Deleted, ApiError> {
+    delete_account_rows(db, actor, target, confirm).await?;
+    Ok(remove_account_files(store_dir, target).await)
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]

@@ -67,6 +67,8 @@ fn request(acct: AccountId, path: &str, max_peers: usize) -> JoinRequest {
         host_uid: "server:x".into(),
         max_peers,
         queue: 16,
+        max_bytes: None,
+        backup: None,
     }
 }
 
@@ -287,6 +289,25 @@ async fn too_many_frames_in_a_second_close_the_peer() {
         send_binary(&mut c, b"x").await;
     }
     assert_eq!(close_code(&mut c).await, 1008);
+}
+
+#[tokio::test]
+async fn exceeding_room_byte_rate_closes_abusive_peer_without_affecting_others() {
+    let limits = Limits {
+        room_bytes_per_second: 100,
+        ..Limits::default()
+    };
+    let s = setup_with(fast(), limits, SavedOutcome::Recorded, 8);
+    let mut a = join(&s, "n.uninote", 1).await;
+    let mut b = join(&s, "n.uninote", 1).await;
+    assert_eq!(next_binary(&mut a).await.unwrap(), b"welcome");
+    assert_eq!(next_binary(&mut b).await.unwrap(), b"welcome");
+    for _ in 0..3 {
+        send_binary(&mut a, &[0u8; 40]).await;
+    }
+    assert_eq!(close_code(&mut a).await, 1008);
+    send_binary(&mut b, b"ok").await;
+    assert_eq!(next_binary(&mut b).await.unwrap(), b"echo:ok");
 }
 
 #[tokio::test]

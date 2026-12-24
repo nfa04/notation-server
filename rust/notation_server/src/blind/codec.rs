@@ -31,6 +31,8 @@ pub enum CodecError {
     MissingPayload,
     #[error("unexpected payload")]
     UnexpectedPayload,
+    #[error("payload too large")]
+    PayloadTooLarge,
 }
 
 /// Client -> Server parsed message.
@@ -112,8 +114,13 @@ pub fn decode_raw(bytes: &[u8]) -> Result<(Value, &[u8]), CodecError> {
     Ok((header, &bytes[end..]))
 }
 
-/// Parses a client binary frame into a typed [`ClientMsg`].
-pub fn decode_client(bytes: &[u8]) -> Result<ClientMsg, CodecError> {
+/// Parses a client binary frame into a typed [`ClientMsg`], enforcing payload size limits
+/// before copying the payload into an owned buffer.
+pub fn decode_client_bounded(
+    bytes: &[u8],
+    max_normal_bytes: usize,
+    max_snapshot_bytes: usize,
+) -> Result<ClientMsg, CodecError> {
     if bytes.len() < 4 {
         return Err(CodecError::TooShort);
     }
@@ -130,6 +137,14 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMsg, CodecError> {
     let hdr: RawClientHeader =
         serde_json::from_slice(&bytes[4..end]).map_err(|_| CodecError::BadHeaderJson)?;
     let payload = &bytes[end..];
+    let limit = if hdr.t == "snapshot" {
+        max_snapshot_bytes
+    } else {
+        max_normal_bytes
+    };
+    if payload.len() > limit {
+        return Err(CodecError::PayloadTooLarge);
+    }
     match hdr.t.as_str() {
         "hello" => {
             if !payload.is_empty() {
@@ -189,6 +204,11 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMsg, CodecError> {
         }
         _ => Err(CodecError::BadMessage),
     }
+}
+
+/// Parses a client binary frame into a typed [`ClientMsg`].
+pub fn decode_client(bytes: &[u8]) -> Result<ClientMsg, CodecError> {
+    decode_client_bounded(bytes, usize::MAX, usize::MAX)
 }
 
 #[cfg(test)]
@@ -275,6 +295,39 @@ mod tests {
         assert_eq!(
             decode_client(&extra_payload),
             Err(CodecError::UnexpectedPayload)
+        );
+    }
+
+    #[test]
+    fn decode_client_bounded_enforces_payload_limits() {
+        let max_normal = 8;
+        let max_snapshot = 16;
+
+        let op_over = encode_frame(&json!({"t": "op", "client_seq": 1}), &[1u8; 9]).unwrap();
+        assert_eq!(
+            decode_client_bounded(&op_over, max_normal, max_snapshot),
+            Err(CodecError::PayloadTooLarge)
+        );
+
+        let eph_over = encode_frame(&json!({"t": "ephemeral"}), &[2u8; 9]).unwrap();
+        assert_eq!(
+            decode_client_bounded(&eph_over, max_normal, max_snapshot),
+            Err(CodecError::PayloadTooLarge)
+        );
+
+        let snap_mid = encode_frame(&json!({"t": "snapshot", "seq": 5}), &[3u8; 12]).unwrap();
+        assert_eq!(
+            decode_client_bounded(&snap_mid, max_normal, max_snapshot).unwrap(),
+            ClientMsg::Snapshot {
+                seq: 5,
+                payload: vec![3u8; 12],
+            }
+        );
+
+        let snap_over = encode_frame(&json!({"t": "snapshot", "seq": 6}), &[4u8; 17]).unwrap();
+        assert_eq!(
+            decode_client_bounded(&snap_over, max_normal, max_snapshot),
+            Err(CodecError::PayloadTooLarge)
         );
     }
 }

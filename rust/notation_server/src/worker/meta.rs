@@ -2,22 +2,22 @@
 //! the worker has written.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::host::{SavedEvent, SavedOutcome};
 use crate::config::Config;
 use crate::db::unix_now;
 use crate::error::ApiError;
-use crate::fsstore::existing_path;
+use crate::fsstore::{AtomicWriter, existing_path, prune_empty_parents, remove_entry};
 use crate::ids::{AccountId, StorePath, random_bytes};
-use crate::storemeta::{RecordError, content_etag, record_write};
+use crate::storemeta::{RecordError, content_etag, fetch_file, record_write};
 
 /// 32 random bytes that live in `DATA_DIR/server_secret` (mode 0600, made on first start). They
 /// are outside the store directory the worker is rooted in. Every live-room secret is derived from
@@ -53,7 +53,7 @@ impl ServerSecret {
                 Ok(Self(bytes))
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let raw = fs::read(&path).await?;
+                let raw = Zeroizing::new(fs::read(&path).await?);
                 let bytes = <[u8; 32]>::try_from(raw.as_slice())
                     .map_err(|_| io::Error::other("server_secret is not 32 bytes"))?;
                 #[cfg(unix)]
@@ -70,11 +70,97 @@ impl ServerSecret {
         }
     }
 
-    /// `HMAC-SHA256(server_secret, "<account_id>|<path>")`: the secret of that note's live room.
-    pub fn room_secret(&self, account: AccountId, path: &StorePath) -> Result<[u8; 32], ApiError> {
+    /// `HMAC-SHA256(server_secret, "<account_id>|<epoch>|<path>")`: the secret of that note's live room.
+    pub fn room_secret(
+        &self,
+        account: AccountId,
+        path: &StorePath,
+        epoch: i64,
+    ) -> Result<[u8; 32], ApiError> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).map_err(|_| ApiError::Internal)?;
-        mac.update(format!("{account}|{path}").as_bytes());
+        mac.update(format!("{account}|{epoch}|{path}").as_bytes());
         Ok(mac.finalize().into_bytes().into())
+    }
+}
+
+/// Copies an existing note file to `DATA_DIR/tmp/bak-<random>.part` so a refused live save can
+/// be rolled back cleanly on disk. Returns `None` if the note does not exist on disk yet.
+pub async fn backup_note(
+    cfg: &Config,
+    account: AccountId,
+    path: &StorePath,
+) -> io::Result<Option<PathBuf>> {
+    let root = cfg.store_dir().join(account.to_string());
+    let Some(disk) = existing_path(&root, path).await? else {
+        return Ok(None);
+    };
+    let tmp_dir = cfg.tmp_dir();
+    fs::create_dir_all(&tmp_dir).await?;
+    let name = random_bytes::<16>()
+        .map_err(|_| io::Error::other("no random bytes"))
+        .map(|b| crate::ids::hex(&b))?;
+    let backup = tmp_dir.join(format!("bak-{name}.part"));
+    fs::copy(&disk, &backup).await?;
+    Ok(Some(backup))
+}
+
+async fn restore_from_backup(backup: &Path, disk: &Path, tmp_dir: &Path) -> io::Result<()> {
+    let mut src = fs::File::open(backup).await?;
+    let mut writer = AtomicWriter::create(tmp_dir).await?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = src.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        writer.write(&buf[..n]).await?;
+    }
+    writer.finish(disk).await
+}
+
+/// Restores the last valid version of a note (from `backup`) or removes un-accounted bytes so
+/// refused worker writes (over quota or `max_file_bytes`) can never linger on disk.
+async fn rollback_note(pool: &PgPool, cfg: &Config, ev: &SavedEvent) {
+    let root = cfg.store_dir().join(ev.account.to_string());
+    let existing_row = match pool.acquire().await {
+        Ok(mut conn) => fetch_file(&mut conn, ev.account.as_uuid(), ev.path.as_str())
+            .await
+            .ok()
+            .flatten(),
+        Err(_) => return,
+    };
+    match existing_row {
+        None => {
+            // File did not exist in DB: remove the un-accounted file written by the worker.
+            if let Ok(Some(disk)) = existing_path(&root, &ev.path).await {
+                let _ = remove_entry(&disk).await;
+                prune_empty_parents(&root, &disk).await;
+            }
+        }
+        Some((_, expected_size, expected_etag)) => {
+            if let Some(backup) = &ev.backup
+                && let Ok(Some(disk)) = existing_path(&root, &ev.path).await
+                && restore_from_backup(backup, &disk, &cfg.tmp_dir())
+                    .await
+                    .is_ok()
+            {
+                return;
+            }
+            // Fallback: if disk file no longer matches DB metadata, remove it so oversized
+            // un-accounted bytes cannot remain readable on disk.
+            if let Ok(Some((actual_size, actual_digest))) =
+                hash_file(&root, &ev.path, u64::MAX).await
+            {
+                let actual_etag = content_etag(actual_digest);
+                let size_ok = i64::try_from(actual_size).ok() == Some(expected_size);
+                if !(size_ok && actual_etag == expected_etag)
+                    && let Ok(Some(disk)) = existing_path(&root, &ev.path).await
+                {
+                    let _ = remove_entry(&disk).await;
+                    prune_empty_parents(&root, &disk).await;
+                }
+            }
+        }
     }
 }
 
@@ -84,13 +170,17 @@ pub async fn record_saved(pool: &PgPool, cfg: &Config, ev: &SavedEvent) -> Saved
     let root = cfg.store_dir().join(ev.account.to_string());
     let hashed = match hash_file(&root, &ev.path, cfg.max_file_bytes).await {
         Ok(Some(h)) => h,
-        Ok(None) => return SavedOutcome::Refused,
+        Ok(None) => {
+            rollback_note(pool, cfg, ev).await;
+            return SavedOutcome::Refused;
+        }
         Err(_) => {
             tracing::error!("a note written by the host worker could not be read back");
             return SavedOutcome::Failed;
         }
     };
     let Ok(size) = i64::try_from(hashed.0) else {
+        rollback_note(pool, cfg, ev).await;
         return SavedOutcome::Refused;
     };
     let etag = content_etag(hashed.1);
@@ -104,12 +194,26 @@ pub async fn record_saved(pool: &PgPool, cfg: &Config, ev: &SavedEvent) -> Saved
     )
     .await
     {
-        Ok(()) => SavedOutcome::Recorded,
+        Ok(()) => {
+            if let Some(backup) = &ev.backup
+                && let Ok(Some(disk)) = existing_path(&root, &ev.path).await
+            {
+                let _ = fs::copy(&disk, backup).await;
+            }
+            SavedOutcome::Recorded
+        }
         Err(RecordError::QuotaExceeded) => {
             tracing::warn!("a live note write was refused: over the quota");
+            rollback_note(pool, cfg, ev).await;
             SavedOutcome::Refused
         }
-        Err(RecordError::NoAccount) => SavedOutcome::Refused,
+        Err(RecordError::NoAccount) => {
+            if let Ok(Some(disk)) = existing_path(&root, &ev.path).await {
+                let _ = remove_entry(&disk).await;
+                prune_empty_parents(&root, &disk).await;
+            }
+            SavedOutcome::Refused
+        }
         Err(RecordError::Db(_)) => {
             tracing::error!("the file metadata of a live note could not be updated");
             SavedOutcome::Failed
@@ -151,14 +255,15 @@ mod tests {
         let p = StorePath::parse("n/a.uninote").unwrap();
         let q = StorePath::parse("n/b.uninote").unwrap();
         let s = ServerSecret::from_bytes([7; 32]);
-        let base = s.room_secret(a, &p).unwrap();
-        assert_eq!(base, s.room_secret(a, &p).unwrap());
-        assert_ne!(base, s.room_secret(b, &p).unwrap());
-        assert_ne!(base, s.room_secret(a, &q).unwrap());
+        let base = s.room_secret(a, &p, 0).unwrap();
+        assert_eq!(base, s.room_secret(a, &p, 0).unwrap());
+        assert_ne!(base, s.room_secret(a, &p, 1).unwrap());
+        assert_ne!(base, s.room_secret(b, &p, 0).unwrap());
+        assert_ne!(base, s.room_secret(a, &q, 0).unwrap());
         assert_ne!(
             base,
             ServerSecret::from_bytes([8; 32])
-                .room_secret(a, &p)
+                .room_secret(a, &p, 0)
                 .unwrap()
         );
     }

@@ -140,6 +140,9 @@ async fn headers_are_set() {
     let (r, _) = get(&s.app, "/").await;
     assert_eq!(header(&r, "cross-origin-opener-policy"), "same-origin");
     assert_eq!(header(&r, "cross-origin-embedder-policy"), "require-corp");
+    assert_eq!(header(&r, "x-frame-options"), "DENY");
+    assert_eq!(header(&r, "referrer-policy"), "no-referrer");
+    assert!(header(&r, "content-security-policy").contains("frame-ancestors 'none'"));
     assert_eq!(header(&r, "cache-control"), "no-cache");
     let (r, _) = get(&s.app, "/main.dart.js").await;
     assert_eq!(header(&r, "cache-control"), "no-cache");

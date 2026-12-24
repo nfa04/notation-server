@@ -269,7 +269,7 @@ pub(crate) async fn read_file(
         let mut conn = state.db.acquire().await?;
         fetch_file(&mut conn, owner.as_uuid(), path.as_str()).await?
     };
-    let (_, _, etag) = row.ok_or(ApiError::NotFound)?;
+    let (_, expected_size, etag) = row.ok_or(ApiError::NotFound)?;
     let cached = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -284,6 +284,14 @@ pub(crate) async fn read_file(
         .ok_or(ApiError::NotFound)?;
     let file = fs::File::open(&disk).await?;
     let len = file.metadata().await?.len();
+    if u64::try_from(expected_size).ok() != Some(len) || len > state.cfg.max_file_bytes {
+        tracing::warn!(
+            expected = expected_size,
+            actual = len,
+            "on-disk file size mismatch"
+        );
+        return Err(ApiError::Internal);
+    }
     let mut resp = Response::new(Body::from_stream(ReaderStream::new(file)));
     let h = resp.headers_mut();
     h.insert(header::ETAG, etag_header(&etag)?);
@@ -314,6 +322,12 @@ pub(crate) async fn write_file(
     body: Body,
     guard: Option<ShareGuard>,
 ) -> Result<Response, ApiError> {
+    let _upload_permit = state
+        .upload_slots
+        .acquire(owner)
+        .map_err(|_| ApiError::RateLimited {
+            retry_after_secs: 2,
+        })?;
     let pre = precondition(headers);
     // A note with a live room is written by the host worker; a store write must not clobber it.
     if state.workers.is_open(owner, path) {
@@ -328,17 +342,47 @@ pub(crate) async fn write_file(
         return Err(ApiError::PayloadTooLarge);
     }
 
+    let (preflight_quota_left, preflight_existing_size) = {
+        let left = crate::storemeta::quota_left(&state.db, owner.as_uuid())
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
+        let mut conn = state.db.acquire().await?;
+        let existing_size = fetch_file(&mut conn, owner.as_uuid(), path.as_str())
+            .await?
+            .map_or(0, |r| r.1);
+        (left, existing_size)
+    };
+    let preflight_budget = u64::try_from(
+        preflight_quota_left
+            .saturating_add(preflight_existing_size)
+            .max(0),
+    )
+    .unwrap_or(0);
+    if let Some(n) = declared
+        && n > preflight_budget
+    {
+        return Err(ApiError::QuotaExceeded);
+    }
+
     // The body goes to a temporary file first; the database is touched only once it is complete.
     let mut writer = AtomicWriter::create(&state.cfg.tmp_dir()).await?;
     let mut hasher = Sha256::new();
     let mut size: u64 = 0;
     let mut body = body;
-    while let Some(frame) = body.frame().await {
+    const BODY_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    let stream_limit = max.min(preflight_budget);
+    while let Some(frame) = tokio::time::timeout(BODY_CHUNK_TIMEOUT, body.frame())
+        .await
+        .map_err(|_| ApiError::BadRequest("body_read_failed"))?
+    {
         let frame = frame.map_err(|_| ApiError::BadRequest("body_read_failed"))?;
         if let Ok(data) = frame.into_data() {
-            size += data.len() as u64;
+            size = size.saturating_add(data.len() as u64);
             if size > max {
                 return Err(ApiError::PayloadTooLarge);
+            }
+            if size > stream_limit {
+                return Err(ApiError::QuotaExceeded);
             }
             hasher.update(&data);
             writer.write(&data).await?;
@@ -366,7 +410,9 @@ pub(crate) async fn write_file(
             .bind(account)
             .fetch_one(&mut *tx)
             .await?;
-    let after = used - existing.as_ref().map_or(0, |r| r.1) + size_db;
+    let after = used
+        .saturating_sub(existing.as_ref().map_or(0, |r| r.1))
+        .saturating_add(size_db);
     if after > quota {
         return Err(ApiError::QuotaExceeded);
     }
@@ -511,14 +557,6 @@ pub(crate) async fn move_path(
         .bind(like_prefix(&to.prefix()))
         .execute(&mut *tx)
         .await?;
-    if let Some(target) = existing_path(&root, to).await? {
-        remove_entry(&target).await?;
-    }
-    let source = existing_path(&root, from)
-        .await?
-        .ok_or(ApiError::Internal)?;
-    let dest = dest_path(&root, to).await?;
-    fs::rename(&source, &dest).await?;
     sqlx::query(
         "UPDATE files SET path = $3::text || substr(path, char_length($2::text) + 1) \
          WHERE account_id = $1 AND (path = $2 OR path LIKE $4)",
@@ -529,6 +567,14 @@ pub(crate) async fn move_path(
     .bind(like_prefix(&from.prefix()))
     .execute(&mut *tx)
     .await?;
+    if let Some(target) = existing_path(&root, to).await? {
+        remove_entry(&target).await?;
+    }
+    let source = existing_path(&root, from)
+        .await?
+        .ok_or(ApiError::Internal)?;
+    let dest = dest_path(&root, to).await?;
+    fs::rename(&source, &dest).await?;
     tx.commit().await?;
     prune_empty_parents(&root, &source).await;
     Ok(StatusCode::NO_CONTENT)

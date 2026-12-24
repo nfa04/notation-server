@@ -60,7 +60,7 @@ impl Drop for AuthKey {
 
 impl AuthKey {
     pub fn parse(s: &str) -> Option<Self> {
-        let raw = URL_SAFE_NO_PAD.decode(s.trim()).ok()?;
+        let raw = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(s.trim()).ok()?);
         <[u8; 32]>::try_from(raw.as_slice()).ok().map(Self)
     }
 
@@ -267,7 +267,11 @@ pub async fn authorize_token(state: &AppState, raw: &str) -> Result<Authorized, 
             .execute(&state.db)
             .await
     {
-        tracing::warn!(error = %e, "could not update last_seen");
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.into_owned());
+        tracing::warn!(sqlstate = ?code, "could not update last_seen");
     }
     Ok(Authorized {
         account: AccountInfo {

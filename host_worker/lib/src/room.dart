@@ -10,6 +10,7 @@ import 'package:notation_content/data/note_file.dart';
 import 'package:notation_content/data/note_pdfs.dart';
 import 'package:notation_content/pdf/page_arrangement.dart';
 import 'package:notation_content/models/canvas_models.dart';
+import 'package:notation_content/models/image_item.dart';
 // (the plain-VM copy of dart:ui's Offset: the analyzer of a program without Flutter cannot resolve the shim that picks it, see ui_types.dart)
 // ignore: implementation_imports
 import 'package:notation_content/src/ui_types_pure.dart' show Offset;
@@ -39,6 +40,7 @@ class RoomConfig {
   /// A change is written this long after it, or at the latest [saveWithin] after the first one not yet written.
   final Duration saveAfter;
   final Duration saveWithin;
+  final int? maxBytes;
 
   const RoomConfig({
     required this.room,
@@ -52,6 +54,7 @@ class RoomConfig {
     this.hostUid,
     this.saveAfter = const Duration(seconds: 2),
     this.saveWithin = const Duration(seconds: 10),
+    this.maxBytes,
   });
 }
 
@@ -123,9 +126,45 @@ class HostRoom {
     final parsed = decodeNoteFile(bytes);
     _parsed = parsed;
     _note = parsed.note;
+    // Clear archive-supplied paths so Replica._readFile can never read arbitrary local files
+    // from the host worker's filesystem (e.g., server_secret or another account's store).
+    for (final list in _note.images.values) {
+      for (var i = 0; i < list.length; i++) {
+        final m = list[i];
+        list[i] = ImageItem(
+          id: m.id,
+          path: '',
+          position: m.position,
+          size: m.size,
+          author: m.author,
+          layer: m.layer,
+          group: m.group,
+        );
+      }
+    }
     _images.addAll(parsed.images);
     _pdf = parsed.pdf;
     _morePdfs = [...parsed.morePdfs];
+  }
+
+  static const int _defaultMediaCapBytes = 64 * 1024 * 1024;
+
+  int get _mediaLimit => config.maxBytes ?? _defaultMediaCapBytes;
+
+  int _imagesBytes() {
+    var total = 0;
+    for (final entry in _images.values) {
+      total += entry.bytes.length;
+    }
+    return total;
+  }
+
+  int _pdfsBytes() {
+    var total = _pdf?.length ?? 0;
+    for (final m in _morePdfs) {
+      total += m.length;
+    }
+    return total;
   }
 
   void _start() {
@@ -138,8 +177,14 @@ class HostRoom {
       },
       makeBox: (id) => TextBoxWidgetModel(id: id, position: Offset.zero),
       saveImage: (id, bytes, ext) {
+        final prevBytes = _images[id]?.bytes.length ?? 0;
+        if (_imagesBytes() - prevBytes + _pdfsBytes() + bytes.length > _mediaLimit) {
+          _events.error('file_too_large', 'media exceeds room max_bytes');
+          return '';
+        }
         _images[id] = (bytes: bytes, extension: ext);
-        return 'image:$id.$ext';
+        // Never return a filesystem path (Replica._readFile reads non-empty paths synchronously).
+        return '';
       },
       onNoteField: (f, d) => Replica.applyNoteField(_note, f, d),
       pdf: _providePdf,
@@ -173,6 +218,14 @@ class HostRoom {
   Future<void> _replacePdf(SharedPdf pdf) async {
     if (_closed) return;
     final all = [pdf, ...pdf.more];
+    var incomingBytes = 0;
+    for (final p in all) {
+      incomingBytes += p.bytes.length;
+    }
+    if (_imagesBytes() + incomingBytes > _mediaLimit) {
+      _events.error('file_too_large', 'pdf exceeds room max_bytes');
+      return;
+    }
     final table = pdf.isTable ? pdf.table([for (var i = 0; i < all.length; i++) '']) : null;
     if (pdf.isTable && table == null) return;
     _note
@@ -281,6 +334,11 @@ class HostRoom {
     _dirtySince = null;
     try {
       final bytes = encode();
+      final limit = config.maxBytes;
+      if (limit != null && bytes.length > limit) {
+        _events.error('file_too_large', 'encoded note exceeds max_bytes');
+        return;
+      }
       final file = File(config.path);
       await file.parent.create(recursive: true);
       final tmp = File('${config.path}.tmp-$pid-${_tmpCounter++}');
@@ -342,17 +400,32 @@ class HostRoom {
   /// Raises an error that nobody catches inside the room's zone (for the tests of what a crash does).
   void crashForTest() => zone.scheduleMicrotask(() => throw StateError('crash for the test'));
 
-  /// Ends the session for everybody, writes the note.
-  Future<void> close() async {
+  /// Ends the session for everybody, writes the note unless [discard] is true.
+  Future<void> close({bool discard = false}) async {
     if (_closed) return;
+    _saveTimer?.cancel();
+    _lastGuestTimer?.cancel();
+    if (discard) {
+      _closed = true;
+      try {
+        await _session.end();
+      } catch (_) {
+        // (discarding: errors ending the session are ignored)
+      }
+      for (final c in List.of(_channels.values)) {
+        c.remoteGone();
+      }
+      _channels.clear();
+      _session.dispose();
+      await _transport.close();
+      return;
+    }
     try {
       await _session.end();
     } catch (_) {
       // (the note is written all the same)
     }
     _closed = true;
-    _saveTimer?.cancel();
-    _lastGuestTimer?.cancel();
     if (!File(config.path).existsSync()) _dirtySince ??= clock(); // (a note that was only made here is kept)
     await flush();
     for (final c in List.of(_channels.values)) {

@@ -64,7 +64,14 @@ impl AtomicWriter {
 impl Drop for AtomicWriter {
     fn drop(&mut self) {
         if !self.done {
-            let _ = std::fs::remove_file(&self.tmp);
+            let tmp = std::mem::take(&mut self.tmp);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(tmp);
+                });
+            } else {
+                let _ = std::fs::remove_file(tmp);
+            }
         }
     }
 }
@@ -91,17 +98,25 @@ fn escapes(root: &Path, p: &Path) -> io::Error {
 pub async fn dest_path(account_root: &Path, path: &StorePath) -> io::Result<PathBuf> {
     fs::create_dir_all(account_root).await?;
     let root = fs::canonicalize(account_root).await?;
-    let full = path.join_on(&root);
-    let Some(parent) = full.parent() else {
-        return Err(escapes(&root, &full));
+    let segs: Vec<&str> = path.as_str().split('/').filter(|s| !s.is_empty()).collect();
+    let Some((name, parents)) = segs.split_last() else {
+        return Err(escapes(&root, &root));
     };
-    fs::create_dir_all(parent).await?;
-    let parent = fs::canonicalize(parent).await?;
-    let Some(name) = full.file_name() else {
-        return Err(escapes(&root, &full));
-    };
+    let mut cur = root.clone();
+    for seg in parents {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur).await {
+            Ok(m) if m.file_type().is_symlink() => return Err(escapes(&root, &cur)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let parent = fs::canonicalize(&cur).await?;
     if !parent.starts_with(&root) {
-        return Err(escapes(&root, &full));
+        return Err(escapes(&root, &cur));
     }
     Ok(parent.join(name))
 }
@@ -130,6 +145,7 @@ pub async fn existing_path(account_root: &Path, path: &StorePath) -> io::Result<
     }
     let resolved = parent.join(name);
     match fs::symlink_metadata(&resolved).await {
+        Ok(m) if m.file_type().is_symlink() => Err(escapes(&root, &resolved)),
         Ok(_) => Ok(Some(resolved)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -198,6 +214,12 @@ mod tests {
         w.write(b"half").await.unwrap();
         drop(w);
         assert!(!dest.exists());
+        for _ in 0..50 {
+            if std::fs::read_dir(&tmp).unwrap().count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     }
 
@@ -224,6 +246,35 @@ mod tests {
         assert!(dest_path(&root, &p).await.is_err());
         assert!(existing_path(&root, &p).await.is_err());
         assert!(!outside.join("x.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaf_symlink_out_of_root_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("acct");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("leaf.txt")).unwrap();
+        let p = StorePath::parse("leaf.txt").unwrap();
+        assert!(existing_path(&root, &p).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ancestor_symlink_does_not_create_dirs_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("acct");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let p = StorePath::parse("link/nested/file.txt").unwrap();
+        assert!(dest_path(&root, &p).await.is_err());
+        assert!(!outside.join("nested").exists());
     }
 
     #[tokio::test]

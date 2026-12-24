@@ -11,6 +11,7 @@
 //! worker last wrote.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,7 @@ pub struct SavedEvent {
     pub account: AccountId,
     pub path: StorePath,
     pub size: u64,
+    pub backup: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +144,8 @@ pub struct JoinRequest {
     pub max_peers: usize,
     /// Frames a peer may have waiting before it is closed as too slow.
     pub queue: usize,
+    pub max_bytes: Option<u64>,
+    pub backup: Option<PathBuf>,
 }
 
 /// What the worker (or the supervisor) tells a peer to do.
@@ -171,6 +175,7 @@ struct Room {
     path: StorePath,
     state: watch::Sender<RoomState>,
     peers: HashMap<String, PeerSlot>,
+    backup: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,12 +193,14 @@ enum Phase {
 struct State {
     phase: Phase,
     generation: u64,
-    tx: Option<mpsc::Sender<Message>>,
+    control_tx: Option<mpsc::Sender<Message>>,
+    frame_tx: Option<mpsc::Sender<Message>>,
     crashes: u32,
     retry_at: Option<Instant>,
     ready_since: Option<Instant>,
     stopping: bool,
     rooms: HashMap<String, Room>,
+    pending_closed: HashMap<String, Vec<tokio::sync::oneshot::Sender<()>>>,
     /// What the worker said in its last `hello`.
     worker_version: Option<String>,
     worker_edit_format: Option<u64>,
@@ -231,23 +238,40 @@ fn lock_state(m: &Mutex<State>) -> MutexGuard<'_, State> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Sends messages in order without waiting; what does not fit goes out from a task.
+fn remove_backup(path: Option<PathBuf>) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(move || {
+            let _ = std::fs::remove_file(path);
+        });
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+struct BackupGuard(Option<PathBuf>);
+
+impl BackupGuard {
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for BackupGuard {
+    fn drop(&mut self) {
+        remove_backup(self.0.take());
+    }
+}
+
+/// Sends control messages in order without waiting.
 fn post(tx: mpsc::Sender<Message>, msgs: Vec<Message>) {
-    let mut it = msgs.into_iter();
-    while let Some(m) = it.next() {
+    for m in msgs {
         match tx.try_send(m) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(m)) => {
-                let rest: Vec<Message> = std::iter::once(m).chain(it).collect();
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn(async move {
-                        for m in rest {
-                            if tx.send(m).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("the control channel to the host worker is full; message dropped");
                 return;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => return,
@@ -289,12 +313,14 @@ impl Workers {
             state: Mutex::new(State {
                 phase,
                 generation: 0,
-                tx: None,
+                control_tx: None,
+                frame_tx: None,
                 crashes: 0,
                 retry_at: None,
                 ready_since: None,
                 stopping: false,
                 rooms: HashMap::new(),
+                pending_closed: HashMap::new(),
                 worker_version: None,
                 worker_edit_format: None,
             }),
@@ -393,7 +419,7 @@ impl Workers {
         match s.phase {
             Phase::Off => Err(Unavailable::NotConfigured),
             Phase::Refused => Err(Unavailable::VersionMismatch),
-            Phase::Ready => match &s.tx {
+            Phase::Ready => match &s.control_tx {
                 Some(tx) => Ok(Some((tx.clone(), s.generation))),
                 None => Err(Unavailable::Restarting),
             },
@@ -442,7 +468,8 @@ impl Workers {
         };
         s.retry_at = Some(Instant::now() + wait);
         s.phase = Phase::Down;
-        s.tx = None;
+        s.control_tx = None;
+        s.frame_tx = None;
     }
 
     async fn start(self: &Arc<Self>) -> Result<(mpsc::Sender<Message>, u64), Unavailable> {
@@ -491,12 +518,14 @@ impl Workers {
             lock_state(&self.state).phase = Phase::Refused;
             return Err(Unavailable::VersionMismatch);
         }
-        let (tx, rx) = mpsc::channel::<Message>(self.cfg.queue_to_worker);
+        let (control_tx, control_rx) = mpsc::channel::<Message>(self.cfg.queue_to_worker.max(1024));
+        let (frame_tx, frame_rx) = mpsc::channel::<Message>(256);
         let generation = {
             let mut s = lock_state(&self.state);
             s.generation += 1;
             s.phase = Phase::Ready;
-            s.tx = Some(tx.clone());
+            s.control_tx = Some(control_tx.clone());
+            s.frame_tx = Some(frame_tx);
             s.ready_since = Some(Instant::now());
             s.retry_at = None;
             s.generation
@@ -509,11 +538,11 @@ impl Workers {
             }),
             Vec::new(),
         );
-        post(tx.clone(), vec![greeting]);
+        post(control_tx.clone(), vec![greeting]);
         let dead = CancellationToken::new();
-        tokio::spawn(write_loop(rx, writer, dead.clone()));
+        tokio::spawn(write_loop(control_rx, frame_rx, writer, dead.clone()));
         tokio::spawn(Arc::clone(self).read_loop(reader, guard, generation, dead));
-        Ok((tx, generation))
+        Ok((control_tx, generation))
     }
 
     async fn read_loop(
@@ -574,15 +603,21 @@ impl Workers {
             "saved" => {
                 let found = {
                     let s = lock_state(&self.state);
-                    s.rooms.get(&room).map(|r| (r.account, r.path.clone()))
+                    s.rooms
+                        .get(&room)
+                        .map(|r| (r.account, r.path.clone(), r.backup.clone()))
                 };
-                let located = found.or_else(|| locate(m.str("path")?));
-                if let Some((account, path)) = located {
+                let located = found.or_else(|| {
+                    let (account, path) = locate(m.str("path")?)?;
+                    Some((account, path, None))
+                });
+                if let Some((account, path, backup)) = located {
                     let size = m.number("size").unwrap_or(0);
                     let _ = saved.send(SavedEvent {
                         account,
                         path,
                         size,
+                        backup,
                     });
                 }
             }
@@ -597,7 +632,7 @@ impl Workers {
         if s.generation != generation {
             return;
         }
-        let tx = s.tx.clone();
+        let tx = s.control_tx.clone();
         let Some(r) = s.rooms.get_mut(room) else {
             return;
         };
@@ -644,11 +679,17 @@ impl Workers {
         if s.generation != generation {
             return;
         }
+        if let Some(waiters) = s.pending_closed.remove(room) {
+            for w in waiters {
+                let _ = w.send(());
+            }
+        }
         if let Some(r) = s.rooms.remove(room) {
             for slot in r.peers.values() {
                 tell_close(slot, 1013, "room closed");
             }
             r.state.send_replace(RoomState::Gone);
+            remove_backup(r.backup);
         }
     }
 
@@ -677,6 +718,7 @@ impl Workers {
             tracing::warn!(code, "the host worker could not open a room");
             if let Some(r) = s.rooms.remove(room) {
                 r.state.send_replace(RoomState::Failed(failure));
+                remove_backup(r.backup);
             }
         } else if code == "room_crashed" {
             tracing::warn!("a room crashed in the host worker");
@@ -685,6 +727,7 @@ impl Workers {
                     tell_close(slot, 1013, "room crashed");
                 }
                 r.state.send_replace(RoomState::Gone);
+                remove_backup(r.backup);
             }
         } else {
             tracing::debug!(code, "the host worker reported an error for a room");
@@ -698,7 +741,7 @@ impl Workers {
         if s.generation != generation {
             return;
         }
-        let tx = s.tx.clone();
+        let tx = s.control_tx.clone();
         let Some(r) = s.rooms.get_mut(&id) else {
             return;
         };
@@ -720,10 +763,16 @@ impl Workers {
         }
         if s.stopping {
             s.phase = Phase::Idle;
-            s.tx = None;
+            s.control_tx = None;
+            s.frame_tx = None;
         } else {
             tracing::error!("the host worker exited; its rooms are closed");
             self.mark_down(&mut s);
+        }
+        for waiters in std::mem::take(&mut s.pending_closed).into_values() {
+            for w in waiters {
+                let _ = w.send(());
+            }
         }
         for r in std::mem::take(&mut s.rooms).into_values() {
             for slot in r.peers.values() {
@@ -733,6 +782,54 @@ impl Workers {
                 .send_replace(RoomState::Failed(JoinError::Unavailable(
                     Unavailable::Restarting,
                 )));
+            remove_backup(r.backup);
+        }
+    }
+
+    /// Force-closes all active rooms of a deleted account without saving them to disk, waiting
+    /// briefly for the worker to acknowledge `room_closed` so subsequent directory removal does not
+    /// race with a final save.
+    pub async fn drop_account_rooms(&self, account: AccountId) {
+        let (tx, closed_waiters, room_ids) = {
+            let mut s = lock_state(&self.state);
+            let ids: Vec<String> = s
+                .rooms
+                .iter()
+                .filter(|(_, r)| r.account == account)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut waiters = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if let Some(r) = s.rooms.remove(id) {
+                    for slot in r.peers.values() {
+                        tell_close(slot, 1008, "revoked");
+                    }
+                    r.state.send_replace(RoomState::Gone);
+                    remove_backup(r.backup);
+                }
+                let (wtx, wrx) = tokio::sync::oneshot::channel();
+                s.pending_closed.entry(id.clone()).or_default().push(wtx);
+                waiters.push(wrx);
+            }
+            (s.control_tx.clone(), waiters, ids)
+        };
+        if let Some(tx) = tx {
+            for id in room_ids {
+                let msg = Message::new(
+                    "close_room",
+                    json!({ "room": id, "discard": true }),
+                    Vec::new(),
+                );
+                let _ = tx.send(msg).await;
+            }
+        }
+        if !closed_waiters.is_empty() {
+            let _ = timeout(Duration::from_secs(2), async {
+                for wrx in closed_waiters {
+                    let _ = wrx.await;
+                }
+            })
+            .await;
         }
     }
 
@@ -741,7 +838,7 @@ impl Workers {
         let tx = {
             let mut s = lock_state(&self.state);
             s.stopping = true;
-            s.tx.clone()
+            s.control_tx.clone()
         };
         let Some(tx) = tx else {
             return;
@@ -758,6 +855,7 @@ impl Workers {
     /// Takes a place in the room of this note, opening the room on the worker if this is the first.
     /// The caller has authenticated the peer and checked its access to `req.path`.
     pub async fn join(self: &Arc<Self>, req: JoinRequest) -> Result<PeerSession, JoinError> {
+        let mut backup = BackupGuard(req.backup);
         let relative = format!("{}/{}", req.account, req.path);
         if relative.len() > 1024 {
             return Err(JoinError::BadPath);
@@ -795,6 +893,7 @@ impl Workers {
                                     path: req.path.clone(),
                                     state,
                                     peers,
+                                    backup: backup.take(),
                                 },
                             );
                             Role::Opener(rx)
@@ -850,17 +949,20 @@ impl Workers {
                 if let (Some(id), Some(obj)) = (&req.note_id, header.as_object_mut()) {
                     obj.insert("note_id".into(), json!(id));
                 }
+                if let (Some(max_bytes), Some(obj)) = (req.max_bytes, header.as_object_mut()) {
+                    obj.insert("max_bytes".into(), json!(max_bytes));
+                }
                 let open = Message::new("open_room", header, Vec::new());
                 if tx.send(open).await.is_err() {
                     return Err(Unavailable::Restarting.into());
                 }
             }
-            let outcome = timeout(
+            let state = match timeout(
                 self.cfg.open_timeout,
                 watcher.wait_for(|s| *s != RoomState::Opening),
             )
-            .await;
-            let state = match outcome {
+            .await
+            {
                 Ok(Ok(s)) => *s,
                 Ok(Err(_)) => RoomState::Gone,
                 Err(_) => {
@@ -877,7 +979,13 @@ impl Workers {
                     continue;
                 }
             }
-            post(tx, vec![peer_msg("peer_joined", &room, &peer)]);
+            if tx
+                .send(peer_msg("peer_joined", &room, &peer))
+                .await
+                .is_err()
+            {
+                return Err(Unavailable::Restarting.into());
+            }
             return Ok(session);
         }
         Err(Unavailable::Restarting.into())
@@ -889,12 +997,13 @@ impl Workers {
         if s.generation != generation {
             return;
         }
-        let tx = s.tx.clone();
+        let tx = s.control_tx.clone();
         if let Some(r) = s.rooms.remove(room) {
             for slot in r.peers.values() {
                 tell_close(slot, 1013, "room did not open");
             }
             r.state.send_replace(RoomState::Gone);
+            remove_backup(r.backup);
             if let Some(tx) = tx {
                 post(tx, vec![room_msg("close_room", room)]);
             }
@@ -906,7 +1015,7 @@ impl Workers {
         if s.generation != generation {
             return;
         }
-        let tx = s.tx.clone();
+        let tx = s.control_tx.clone();
         let Some(r) = s.rooms.get_mut(room) else {
             return;
         };
@@ -940,7 +1049,7 @@ impl Workers {
         if *r.state.borrow() != RoomState::Open || !r.peers.contains_key(peer) {
             return None;
         }
-        s.tx.clone()
+        s.frame_tx.clone()
     }
 }
 
@@ -957,17 +1066,23 @@ fn base64_url(bytes: &[u8]) -> String {
 }
 
 async fn write_loop(
-    mut rx: mpsc::Receiver<Message>,
+    mut control_rx: mpsc::Receiver<Message>,
+    mut frame_rx: mpsc::Receiver<Message>,
     mut writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     dead: CancellationToken,
 ) {
     loop {
         let msg = tokio::select! {
-            m = rx.recv() => m,
-            () = dead.cancelled() => None,
-        };
-        let Some(msg) = msg else {
-            break;
+            biased;
+            () = dead.cancelled() => break,
+            c = control_rx.recv() => match c {
+                Some(m) => m,
+                None => break,
+            },
+            f = frame_rx.recv() => match f {
+                Some(m) => m,
+                None => break,
+            },
         };
         if codec::write_message(&mut writer, &msg).await.is_err() {
             // The worker is gone; the reader notices and restarts.

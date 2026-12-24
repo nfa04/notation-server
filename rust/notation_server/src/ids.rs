@@ -135,12 +135,12 @@ impl<K> Token<K> {
 
     /// Accepts only what [`Token::generate`] makes (43 characters decoding to 32 bytes).
     pub fn parse(s: &str) -> Option<Self> {
-        let raw = URL_SAFE_NO_PAD.decode(s.trim()).ok()?;
+        let raw = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(s.trim()).ok()?);
         if raw.len() != 32 {
             return None;
         }
         Some(Self {
-            text: URL_SAFE_NO_PAD.encode(raw),
+            text: URL_SAFE_NO_PAD.encode(&*raw),
             kind: PhantomData,
         })
     }

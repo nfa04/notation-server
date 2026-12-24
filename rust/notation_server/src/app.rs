@@ -15,6 +15,7 @@ use crate::blind::BlindRooms;
 use crate::config::Config;
 use crate::ratelimit::RateLimiter;
 use crate::revocation::Revocations;
+use crate::rooms::hub::AccountSockets;
 use crate::rooms::{Limits, Rooms};
 use crate::routes;
 use crate::settings::{Settings, SettingsCell};
@@ -42,6 +43,8 @@ pub struct AppState {
     pub settings: Arc<SettingsCell>,
     /// Closes open WebSockets of accounts and devices that were just revoked.
     pub revocations: Arc<Revocations>,
+    /// Caps concurrent store uploads per account.
+    pub upload_slots: Arc<AccountSockets>,
     /// When this process started (for the admin stats).
     pub started: Instant,
 }
@@ -69,6 +72,7 @@ impl AppState {
             server_secret: None,
             settings: Arc::new(SettingsCell::new(Settings::defaults(&cfg))),
             revocations: Arc::new(Revocations::new()),
+            upload_slots: AccountSockets::new(4),
             started: Instant::now(),
             ip_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_ip_per_min)),
             account_limiter: Arc::new(RateLimiter::per_minute(cfg.rate_account_per_min)),
@@ -163,14 +167,18 @@ impl FromRequestParts<AppState> for ClientIp {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         if state.cfg.trust_proxy {
-            // The last entry is the one the proxy we trust added.
+            // The last entry of the last header is the one the proxy we trust added.
             if let Some(ip) = parts
                 .headers
-                .get("x-forwarded-for")
+                .get_all("x-forwarded-for")
+                .into_iter()
+                .next_back()
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.rsplit(',').next())
+                .map(str::trim)
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
             {
-                return Ok(Self(ip.trim().to_owned()));
+                return Ok(Self(ip.to_string()));
             }
         }
         let ip = parts

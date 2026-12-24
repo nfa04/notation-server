@@ -645,7 +645,26 @@ async fn step_by_step_schema_upgrade_preserves_existing_data() {
         .await
         .expect("0005");
 
-    // Verify all pre-upgrade rows survived with expected nullable new columns.
+    // Step 6: 0006_kdf_salt.sql
+    sqlx::raw_sql(include_str!("../migrations/0006_kdf_salt.sql"))
+        .execute(&pool)
+        .await
+        .expect("0006");
+
+    // Step 7: 0007_room_key_epoch.sql
+    sqlx::raw_sql(include_str!("../migrations/0007_room_key_epoch.sql"))
+        .execute(&pool)
+        .await
+        .expect("0007");
+
+    // Verify all pre-upgrade rows survived with expected nullable/default new columns.
+    let (epoch,): (i64,) = sqlx::query_as("SELECT room_key_epoch FROM accounts WHERE id = $1")
+        .bind(alice)
+        .fetch_one(&pool)
+        .await
+        .expect("alice room_key_epoch");
+    assert_eq!(epoch, 0i64);
+
     let (pk,): (Option<Vec<u8>>,) =
         sqlx::query_as("SELECT share_public_key FROM accounts WHERE id = $1")
             .bind(alice)
@@ -686,4 +705,109 @@ async fn step_by_step_schema_upgrade_preserves_existing_data() {
     let pool2 = db::connect(&url, Some(&schema2)).await.expect("pool2");
     db::migrate(&pool2).await.expect("migrate first");
     db::migrate(&pool2).await.expect("migrate second");
+}
+
+fn lazy_router(mut tweak: impl FnMut(&mut Config)) -> (Router, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = test_config(dir.path(), "postgres://nobody@localhost/none");
+    tweak(&mut cfg);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy(&cfg.database_url)
+        .expect("lazy pool");
+    (router(AppState::new(pool, cfg)), dir)
+}
+
+#[tokio::test]
+async fn trust_proxy_uses_last_xff_header_and_blocks_spoofed_first_header() {
+    let (app, _dir) = lazy_router(|cfg| {
+        cfg.trust_proxy = true;
+        cfg.rate_ip_per_min = 2;
+        cfg.rate_account_per_min = 100;
+    });
+    let body = json!({ "username": "nobody", "auth_key": "not-a-key" }).to_string();
+    let expected = [
+        ("198.51.100.1", StatusCode::BAD_REQUEST),
+        ("198.51.100.2", StatusCode::BAD_REQUEST),
+        ("198.51.100.3", StatusCode::TOO_MANY_REQUESTS),
+    ];
+    for (spoofed, want) in expected {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", spoofed)
+            .header("x-forwarded-for", "203.0.113.5")
+            .body(Body::from(body.clone()))
+            .expect("req");
+        let resp = app.clone().oneshot(req).await.expect("resp");
+        assert_eq!(resp.status(), want, "spoofed={spoofed}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_login_username_does_not_bloat_rate_limiter() {
+    let (app, _dir) = lazy_router(|cfg| {
+        cfg.rate_ip_per_min = 100;
+        cfg.rate_account_per_min = 1;
+    });
+    let body = json!({
+        "username": "a".repeat(100_000),
+        "auth_key": "not-a-key",
+    })
+    .to_string();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/login")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .expect("req");
+    let resp = app.oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let json: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(json["error"], "invalid_credentials");
+}
+
+#[tokio::test]
+async fn zero_quota_upload_rejected_before_streaming_full_file_and_leaves_no_tmp() {
+    let Some(app) = setup_app().await else {
+        return;
+    };
+    let (alice_id, _alice_dev, alice_tok) =
+        make_account(&app.pool, "alice", Mode::Transparent, false).await;
+    sqlx::query("UPDATE accounts SET quota_bytes = 0 WHERE id = $1")
+        .bind(alice_id.as_uuid())
+        .execute(&app.pool)
+        .await
+        .expect("set zero quota");
+
+    // 1. With Content-Length header.
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/store/file/big.bin")
+        .header("authorization", format!("Bearer {alice_tok}"))
+        .body(Body::from(vec![b'x'; 1024]))
+        .expect("req");
+    let resp = app.router.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+    // 2. Without Content-Length header (streaming body).
+    let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+        vec![Ok(vec![b'x'; 512]), Ok(vec![b'x'; 512])];
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/store/file/big.bin")
+        .header("authorization", format!("Bearer {alice_tok}"))
+        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+        .expect("req");
+    let resp = app.router.clone().oneshot(req).await.expect("resp");
+    assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+    let tmp_dir = app._dir.path().join("tmp");
+    if tmp_dir.exists() {
+        let entries: Vec<_> = std::fs::read_dir(&tmp_dir).expect("read tmp dir").collect();
+        assert!(entries.is_empty(), "leftover tmp files: {entries:?}");
+    }
 }

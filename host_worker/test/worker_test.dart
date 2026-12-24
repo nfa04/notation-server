@@ -15,6 +15,7 @@ import 'package:notation_content/data/note_pdfs.dart';
 import 'package:notation_content/pdf/page_arrangement.dart';
 import 'package:notation_content/src/ui_types_pure.dart' show Size; // ignore: implementation_imports
 import 'package:notation_content/models/canvas_models.dart';
+import 'package:notation_content/models/image_item.dart';
 import 'package:notation_content/src/ui_types_pure.dart' show Color, Offset; // ignore: implementation_imports
 import 'package:notation_host_worker/src/protocol.dart';
 import 'package:test/test.dart';
@@ -565,4 +566,215 @@ void main() {
     final s = base64Url.encode(invite.secret);
     expect(base64Url.decode(base64Url.normalize(s.replaceAll('=', ''))), invite.secret);
   });
+
+  test('crafted note manifest pointing images[].file outside store root never leaks file bytes', () async {
+    final secretDir = Directory.systemTemp.createTempSync('host_worker_secret_');
+    addTearDown(() {
+      if (secretDir.existsSync()) secretDir.deleteSync(recursive: true);
+    });
+    const secretText = 'SECRET-DATA-123';
+    final secretBytes = Uint8List.fromList(utf8.encode(secretText));
+    final secretFile = File('${secretDir.path}/secret.txt')..writeAsBytesSync(secretBytes);
+
+    final note = NoteData(id: 'n-crafted', title: 'Crafted');
+    note.images[0] = [
+      ImageItem(
+        id: 'img1',
+        path: '',
+        position: Offset.zero,
+        size: const Size(10, 10),
+      ),
+    ];
+    final safeBytes = encodeNoteFile(
+      NoteFileParts(
+        note,
+        images: {'img1': Uint8List.fromList([0x89, 0x50, 0x4E, 0x47])},
+        imageExtensions: {'img1': 'png'},
+        createdAt: DateTime.utc(2026, 1, 1),
+        updatedAt: DateTime.utc(2026, 1, 2),
+      ),
+    );
+    final (craftedBytes, patched) = _patchManifestImageFiles(safeBytes, secretFile.path);
+    expect(patched, greaterThan(0), reason: 'manifest.json must contain an images[].file entry to patch');
+
+    noteFile('alice/crafted.notation').writeAsBytesSync(craftedBytes);
+    final opened = await driver.open('crafted', 'alice/crafted.notation', invite.secret);
+    expect(opened.type, 'room_opened', reason: '${opened.header}');
+
+    final room = driver.worker.room('crafted')!;
+    for (final item in room.note.images.values.expand((list) => list)) {
+      expect(item.path, '', reason: 'HostRoom._load must clear archive-supplied ImageItem.path');
+    }
+
+    final ben = await join('Ben', room: 'crafted');
+    await settled(1);
+    expect(ben.welcome, isNotNull);
+
+    for (final msg in driver.all('frame')) {
+      expect(_containsBytes(msg.body, secretBytes), isFalse, reason: 'guest frame leaked external file bytes');
+    }
+    expect(_containsBytes(room.encode(), secretBytes), isFalse, reason: 'encoded note leaked external file bytes');
+  });
+}
+
+int _crc32(List<int> data) {
+  var crc = 0xFFFFFFFF;
+  for (final b in data) {
+    crc ^= b;
+    for (var i = 0; i < 8; i++) {
+      crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+    }
+  }
+  return (~crc) & 0xFFFFFFFF;
+}
+
+bool _containsBytes(List<int> haystack, List<int> needle) {
+  if (needle.isEmpty) return true;
+  for (var i = 0; i <= haystack.length - needle.length; i++) {
+    var match = true;
+    for (var j = 0; j < needle.length; j++) {
+      if (haystack[i + j] != needle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+/// Rewrites `manifest.json` image file references inside a `.notation` zip archive to [targetPath]
+/// and re-packs the entries uncompressed (method 0).
+(Uint8List, int) _patchManifestImageFiles(Uint8List zipBytes, String targetPath) {
+  final bd = ByteData.sublistView(zipBytes);
+  var eocd = -1;
+  final minOff = max(0, zipBytes.length - 65557);
+  for (var i = zipBytes.length - 22; i >= minOff; i--) {
+    if (bd.getUint32(i, Endian.little) == 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw StateError('zip EOCD not found');
+  final entryCount = bd.getUint16(eocd + 10, Endian.little);
+  var cdPos = bd.getUint32(eocd + 16, Endian.little);
+
+  var patched = 0;
+  void patchNode(Object? node) {
+    if (node is Map) {
+      final images = node['images'];
+      if (images != null) {
+        void patchEntry(Object? entry) {
+          if (entry is Map) {
+            if (entry.containsKey('file')) {
+              entry['file'] = targetPath;
+              patched++;
+            }
+            if (entry.containsKey('path')) {
+              entry['path'] = targetPath;
+              patched++;
+            }
+          } else if (entry is List) {
+            for (final item in entry) {
+              patchEntry(item);
+            }
+          }
+        }
+
+        if (images is Map) {
+          for (final value in images.values) {
+            patchEntry(value);
+          }
+        } else {
+          patchEntry(images);
+        }
+      }
+      for (final value in node.values) {
+        patchNode(value);
+      }
+    } else if (node is List) {
+      for (final item in node) {
+        patchNode(item);
+      }
+    }
+  }
+
+  final entries = <(List<int> name, List<int> data)>[];
+  for (var i = 0; i < entryCount; i++) {
+    if (bd.getUint32(cdPos, Endian.little) != 0x02014b50) {
+      throw StateError('bad central directory signature');
+    }
+    final method = bd.getUint16(cdPos + 10, Endian.little);
+    final compSize = bd.getUint32(cdPos + 20, Endian.little);
+    final nameLen = bd.getUint16(cdPos + 28, Endian.little);
+    final extraLen = bd.getUint16(cdPos + 30, Endian.little);
+    final commentLen = bd.getUint16(cdPos + 32, Endian.little);
+    final localOff = bd.getUint32(cdPos + 42, Endian.little);
+    final nameBytes = zipBytes.sublist(cdPos + 46, cdPos + 46 + nameLen);
+    final name = utf8.decode(nameBytes);
+    cdPos += 46 + nameLen + extraLen + commentLen;
+
+    if (bd.getUint32(localOff, Endian.little) != 0x04034b50) {
+      throw StateError('bad local file header signature');
+    }
+    final localNameLen = bd.getUint16(localOff + 26, Endian.little);
+    final localExtraLen = bd.getUint16(localOff + 28, Endian.little);
+    final dataStart = localOff + 30 + localNameLen + localExtraLen;
+    final comp = zipBytes.sublist(dataStart, dataStart + compSize);
+    final raw = switch (method) {
+      0 => comp,
+      8 => ZLibCodec(raw: true).decode(comp),
+      _ => throw StateError('unsupported zip compression method: $method'),
+    };
+    if (name == 'manifest.json') {
+      final decoded = jsonDecode(utf8.decode(raw));
+      patchNode(decoded);
+      entries.add((nameBytes, utf8.encode(jsonEncode(decoded))));
+    } else {
+      entries.add((nameBytes, raw));
+    }
+  }
+
+  final out = BytesBuilder(copy: false);
+  final cd = BytesBuilder(copy: false);
+  for (final (nameBytes, data) in entries) {
+    final localOff = out.length;
+    final crc = _crc32(data);
+    final lh = ByteData(30)
+      ..setUint32(0, 0x04034b50, Endian.little)
+      ..setUint16(4, 20, Endian.little)
+      ..setUint32(14, crc, Endian.little)
+      ..setUint32(18, data.length, Endian.little)
+      ..setUint32(22, data.length, Endian.little)
+      ..setUint16(26, nameBytes.length, Endian.little);
+    out
+      ..add(lh.buffer.asUint8List())
+      ..add(nameBytes)
+      ..add(data);
+
+    final ch = ByteData(46)
+      ..setUint32(0, 0x02014b50, Endian.little)
+      ..setUint16(4, 20, Endian.little)
+      ..setUint16(6, 20, Endian.little)
+      ..setUint32(16, crc, Endian.little)
+      ..setUint32(20, data.length, Endian.little)
+      ..setUint32(24, data.length, Endian.little)
+      ..setUint16(28, nameBytes.length, Endian.little)
+      ..setUint32(42, localOff, Endian.little);
+    cd
+      ..add(ch.buffer.asUint8List())
+      ..add(nameBytes);
+  }
+  final cdOffset = out.length;
+  final cdBytes = cd.toBytes();
+  final end = ByteData(22)
+    ..setUint32(0, 0x06054b50, Endian.little)
+    ..setUint16(8, entries.length, Endian.little)
+    ..setUint16(10, entries.length, Endian.little)
+    ..setUint32(12, cdBytes.length, Endian.little)
+    ..setUint32(16, cdOffset, Endian.little);
+  out
+    ..add(cdBytes)
+    ..add(end.buffer.asUint8List());
+  return (out.toBytes(), patched);
 }

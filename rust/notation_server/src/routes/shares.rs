@@ -136,6 +136,22 @@ fn parse_id(s: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(s).map_err(|_| ApiError::NotFound)
 }
 
+fn limit_people(state: &AppState, ip: &str, account: AccountId) -> Result<(), ApiError> {
+    state
+        .ip_limiter
+        .check(&format!("ip:{ip}"))
+        .and_then(|()| state.account_limiter.check(&format!("people:{account}")))
+        .map_err(|retry_after_secs| ApiError::RateLimited { retry_after_secs })
+}
+
+async fn rotate_room_key_epoch(conn: &mut PgConnection, owner: Uuid) -> Result<(), ApiError> {
+    sqlx::query("UPDATE accounts SET room_key_epoch = room_key_epoch + 1 WHERE id = $1")
+        .bind(owner)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- people
 
 #[derive(Deserialize)]
@@ -149,15 +165,7 @@ async fn people(
     auth: Authorized,
     Query(q): Query<PeopleQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    state
-        .ip_limiter
-        .check(&format!("ip:{ip}"))
-        .and_then(|()| {
-            state
-                .account_limiter
-                .check(&format!("people:{}", auth.account.id))
-        })
-        .map_err(|retry_after_secs| ApiError::RateLimited { retry_after_secs })?;
+    limit_people(&state, &ip, auth.account.id)?;
     let text = q.q.unwrap_or_default().trim().to_lowercase();
     if text.chars().count() < 2 {
         return Err(ApiError::BadRequest("short_query"));
@@ -198,18 +206,21 @@ async fn people(
 
 async fn person_share_key(
     State(state): State<AppState>,
-    _auth: Authorized,
+    ClientIp(ip): ClientIp,
+    auth: Authorized,
     Path(username): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let name = normalise_username(&username).ok_or(ApiError::NotFoundWith("no_such_person"))?;
+    limit_people(&state, &ip, auth.account.id)?;
+    let name = normalise_username(&username).ok_or(ApiError::NotFound)?;
     let row: Option<(Uuid, String, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT id, username, share_public_key FROM accounts WHERE username = $1 AND NOT disabled",
     )
     .bind(&name)
     .fetch_optional(&state.db)
     .await?;
-    let (id, username, pk) = row.ok_or(ApiError::NotFoundWith("no_such_person"))?;
-    let pk = pk.ok_or(ApiError::NotFound)?;
+    let (id, username, Some(pk)) = row.ok_or(ApiError::NotFound)? else {
+        return Err(ApiError::NotFound);
+    };
     Ok(Json(json!({
         "id": id,
         "username": username,
@@ -229,9 +240,11 @@ struct CreateShare {
 
 async fn create(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     auth: Authorized,
     Json(req): Json<CreateShare>,
 ) -> Result<Json<Value>, ApiError> {
+    limit_people(&state, &ip, auth.account.id)?;
     let place = parse_place(&req.place)?;
     let role = Role::parse(&req.role)?;
     let wrapped_key = match req.wrapped_key.as_deref() {
@@ -293,6 +306,9 @@ async fn create(
     )
     .await?;
     let row = fetch_share(&mut tx, id).await?;
+    if !inserted && role != Role::Write {
+        rotate_room_key_epoch(&mut tx, auth.account.id.as_uuid()).await?;
+    }
     tx.commit().await?;
     if !inserted && role != Role::Write {
         // Live rooms joined through this share were write rooms: end them.
@@ -390,6 +406,9 @@ async fn patch_role(
     )
     .await?;
     let row = fetch_share(&mut tx, id).await?;
+    if role != Role::Write {
+        rotate_room_key_epoch(&mut tx, auth.account.id.as_uuid()).await?;
+    }
     tx.commit().await?;
     if role != Role::Write {
         // Live rooms joined through this share were write rooms: end them.
@@ -427,6 +446,7 @@ async fn remove_one(
         Some(&id.to_string()),
     )
     .await?;
+    rotate_room_key_epoch(&mut tx, owner).await?;
     tx.commit().await?;
     state.revocations.share(id);
     Ok(StatusCode::NO_CONTENT)
@@ -454,6 +474,9 @@ async fn remove_place(
             Some(&id.to_string()),
         )
         .await?;
+    }
+    if !gone.is_empty() {
+        rotate_room_key_epoch(&mut tx, auth.account.id.as_uuid()).await?;
     }
     tx.commit().await?;
     for (id,) in gone {

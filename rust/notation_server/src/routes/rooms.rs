@@ -20,12 +20,13 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::app::AppState;
 use crate::auth::{Authorized, Mode, authorize_token};
 use crate::blind::ws::run_blind_peer;
 use crate::error::ApiError;
-use crate::ids::{AccountId, StorePath};
+use crate::ids::{AccountId, DeviceId, StorePath};
 use crate::revocation::Watch;
 use crate::rooms::valid_room;
 use crate::rooms::ws::{Kind, open};
@@ -92,20 +93,26 @@ async fn connect(
         &room,
         who.account.id,
         state.revocations.watch(who.account.id, who.device_id),
-        protocol,
+        protocol.map(|p| p.as_str().to_owned()),
     ))
 }
 
 /// The token of the request and, when it came as a subprotocol, that subprotocol (to echo).
-fn find_token(headers: &HeaderMap, ws: &WebSocketUpgrade) -> Option<(String, Option<String>)> {
+fn find_token(
+    headers: &HeaderMap,
+    ws: &WebSocketUpgrade,
+) -> Option<(Zeroizing<String>, Option<Zeroizing<String>>)> {
     if let Some(header) = headers.get(AUTHORIZATION) {
         let raw = header.to_str().ok()?.strip_prefix("Bearer ")?;
-        return Some((raw.to_owned(), None));
+        return Some((Zeroizing::new(raw.to_owned()), None));
     }
     ws.requested_protocols().find_map(|p| {
         let p = p.to_str().ok()?;
         let token = p.strip_prefix(TOKEN_PROTOCOL_PREFIX)?;
-        Some((token.to_owned(), Some(p.to_owned())))
+        Some((
+            Zeroizing::new(token.to_owned()),
+            Some(Zeroizing::new(p.to_owned())),
+        ))
     })
 }
 
@@ -145,12 +152,25 @@ fn admit_transparent(state: &AppState, owner_mode: Mode) -> Result<(), ApiError>
     Ok(())
 }
 
-fn secret_of(state: &AppState, account: AccountId, path: &StorePath) -> Result<[u8; 32], ApiError> {
+async fn account_room_epoch(pool: &sqlx::PgPool, account: AccountId) -> Result<i64, ApiError> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT room_key_epoch FROM accounts WHERE id = $1")
+        .bind(account.as_uuid())
+        .fetch_optional(pool)
+        .await?;
+    row.map(|r| r.0).ok_or(ApiError::Unauthorized)
+}
+
+async fn secret_of(
+    state: &AppState,
+    account: AccountId,
+    path: &StorePath,
+) -> Result<[u8; 32], ApiError> {
     let server = state
         .server_secret
         .as_ref()
         .ok_or_else(|| unavailable(Unavailable::NoServerSecret))?;
-    server.room_secret(account, path)
+    let epoch = account_room_epoch(&state.db, account).await?;
+    server.room_secret(account, path, epoch)
 }
 
 struct RoomTarget {
@@ -165,7 +185,7 @@ struct RoomTarget {
 async fn join_transparent_room(
     state: AppState,
     ws: WebSocketUpgrade,
-    protocol: Option<String>,
+    protocol: Option<Zeroizing<String>>,
     target: RoomTarget,
     q: RoomQuery,
 ) -> Result<Response, ApiError> {
@@ -182,31 +202,42 @@ async fn join_transparent_room(
         other => other,
     };
     let account = owner.as_uuid();
-    {
+    let existing_size = {
         let mut conn = state.db.acquire().await?;
-        let exists = fetch_file(&mut conn, account, path.as_str())
-            .await?
-            .is_some();
-        if !exists {
-            if !create {
-                return Err(ApiError::NotFound);
+        let row = fetch_file(&mut conn, account, path.as_str()).await?;
+        match row {
+            Some((_, size, _)) => size,
+            None => {
+                if !create {
+                    return Err(ApiError::NotFound);
+                }
+                check_shape(&mut conn, account, &path).await?;
+                0
             }
-            check_shape(&mut conn, account, &path).await?;
         }
-    }
-    if quota_left(&state.db, account)
+    };
+    let left = quota_left(&state.db, account)
         .await?
-        .is_none_or(|left| left <= 0)
-    {
+        .ok_or(ApiError::QuotaExceeded)?;
+    if left <= 0 {
         return Err(ApiError::QuotaExceeded);
     }
-    let secret = secret_of(&state, owner, &path)?;
+    let max_bytes = state
+        .cfg
+        .max_file_bytes
+        .min(u64::try_from(left.saturating_add(existing_size).max(0)).unwrap_or(0));
+    let secret = secret_of(&state, owner, &path).await?;
     let limits = state.rooms.limits.clone();
     let busy = || ApiError::RateLimited {
         retry_after_secs: 5,
     };
     let permit = state.rooms.sockets.acquire(caller).map_err(|_| busy())?;
     let permit = permit.watching(watch);
+    let backup = if existing_size > 0 {
+        crate::worker::meta::backup_note(&state.cfg, owner, &path).await?
+    } else {
+        None
+    };
     let request = JoinRequest {
         account: owner,
         path,
@@ -217,22 +248,28 @@ async fn join_transparent_room(
         host_uid: format!("server:{owner}"),
         max_peers: limits.max_peers,
         queue: limits.room_queue,
+        max_bytes: Some(max_bytes),
+        backup,
     };
     let session = state.workers.join(request).await.map_err(join_error)?;
     let max = limits.room_frame_bytes.saturating_mul(4);
     let ws = ws.max_message_size(max).max_frame_size(max);
     let ws = match protocol {
-        Some(p) if HeaderValue::from_str(&p).is_ok() => ws.protocols([p]),
+        Some(p) if HeaderValue::from_str(p.as_str()).is_ok() => {
+            ws.protocols([p.as_str().to_owned()])
+        }
         _ => ws,
     };
     Ok(ws.on_upgrade(move |socket| run_peer(socket, session, permit, limits)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join_blind_room(
     state: AppState,
     ws: WebSocketUpgrade,
-    protocol: Option<String>,
+    protocol: Option<Zeroizing<String>>,
     caller: AccountId,
+    caller_device: DeviceId,
     watch: Watch,
     owner: AccountId,
     path: StorePath,
@@ -248,12 +285,24 @@ fn join_blind_room(
         .saturating_add(crate::blind::codec::MAX_HEADER_BYTES);
     let ws = ws.max_message_size(max).max_frame_size(max);
     let ws = match protocol {
-        Some(p) if HeaderValue::from_str(&p).is_ok() => ws.protocols([p]),
+        Some(p) if HeaderValue::from_str(p.as_str()).is_ok() => {
+            ws.protocols([p.as_str().to_owned()])
+        }
         _ => ws,
     };
     let blind_rooms = Arc::clone(&state.blind_rooms);
-    Ok(ws
-        .on_upgrade(move |socket| run_blind_peer(socket, blind_rooms, owner, path, permit, limits)))
+    Ok(ws.on_upgrade(move |socket| {
+        run_blind_peer(
+            socket,
+            blind_rooms,
+            owner,
+            path,
+            caller,
+            caller_device,
+            permit,
+            limits,
+        )
+    }))
 }
 
 /// `GET /api/room/{path}` (WebSocket): the live room of the note at `path` in the caller's own
@@ -346,6 +395,7 @@ async fn blind_room(
         ws,
         protocol,
         who.account.id,
+        who.device_id,
         watch,
         who.account.id,
         path,
@@ -370,7 +420,16 @@ async fn shared_blind_room(
     r.writable()?;
     let path = r.file(&raw)?;
     let watch = watch.through_share(r.guard.share, r.owner);
-    join_blind_room(state, ws, protocol, who.account.id, watch, r.owner, path)
+    join_blind_room(
+        state,
+        ws,
+        protocol,
+        who.account.id,
+        who.device_id,
+        watch,
+        r.owner,
+        path,
+    )
 }
 
 /// A note id or any other id the worker takes: `[A-Za-z0-9._:-]{1,128}`.
@@ -446,7 +505,7 @@ async fn invite(
         }
     }
 
-    let secret = secret_of(&state, owner, &path)?;
+    let secret = secret_of(&state, owner, &path).await?;
     let client_mismatch = q
         .edit_format
         .is_some_and(|v| v != crate::EDIT_FORMAT_VERSION);

@@ -83,8 +83,11 @@ impl IntoResponse for ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
-        // Database errors never carry request secrets; log the kind only.
-        tracing::error!(error = %e, "database error");
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.into_owned());
+        tracing::error!(sqlstate = ?code, "database error");
         Self::Internal
     }
 }

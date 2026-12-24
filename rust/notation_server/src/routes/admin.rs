@@ -138,15 +138,18 @@ async fn delete_user(
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let store = state.cfg.store_dir();
-    let done = admin::delete_account(
+    admin::delete_account_rows(
         &state.db,
-        &store,
         me.account.id,
         id,
         q.get("confirm").map(String::as_str),
     )
     .await?;
     state.revocations.account(id);
+    let account = crate::ids::AccountId::from_uuid(id);
+    state.workers.drop_account_rooms(account).await;
+    state.blind_rooms.drop_account_rooms(account).await;
+    let done = admin::remove_account_files(&store, id).await;
     Ok(Json(
         json!({ "deleted": true, "files_removed": done.files_removed }),
     ))

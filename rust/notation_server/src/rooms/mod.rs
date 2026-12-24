@@ -42,6 +42,8 @@ pub struct Limits {
     pub room_frames_per_second: u32,
     /// Frames a device of a transparent room may have waiting.
     pub room_queue: usize,
+    /// Maximum bytes a device may send into a transparent room in one second.
+    pub room_bytes_per_second: usize,
 }
 
 impl Default for Limits {
@@ -59,6 +61,7 @@ impl Default for Limits {
             room_frame_bytes: 1024 * 1024,
             room_frames_per_second: 200,
             room_queue: 256,
+            room_bytes_per_second: 4 * 1024 * 1024,
         }
     }
 }

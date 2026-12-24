@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub database_url: String,
     pub data_dir: PathBuf,
@@ -80,5 +80,52 @@ impl Config {
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.data_dir.join("tmp")
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("database_url", &"<redacted>")
+            .field("data_dir", &self.data_dir)
+            .field("bind", &self.bind)
+            .field("max_file_bytes", &self.max_file_bytes)
+            .field("default_quota_bytes", &self.default_quota_bytes)
+            .field("trust_proxy", &self.trust_proxy)
+            .field("rate_ip_per_min", &self.rate_ip_per_min)
+            .field("rate_account_per_min", &self.rate_account_per_min)
+            .field("max_sockets_per_account", &self.max_sockets_per_account)
+            .field("host_worker_bin", &self.host_worker_bin)
+            .field("host_worker_eager", &self.host_worker_eager)
+            .field("host_worker_max_rooms", &self.host_worker_max_rooms)
+            .field("web_dir", &self.web_dir)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_database_url() {
+        let cfg = Config {
+            database_url: "postgres://user:supersecretpw@localhost/db".into(),
+            data_dir: PathBuf::from("data"),
+            bind: "127.0.0.1:8080".into(),
+            max_file_bytes: 1024,
+            default_quota_bytes: 4096,
+            trust_proxy: false,
+            rate_ip_per_min: 30,
+            rate_account_per_min: 10,
+            max_sockets_per_account: 32,
+            host_worker_bin: None,
+            host_worker_eager: false,
+            host_worker_max_rooms: 64,
+            web_dir: None,
+        };
+        let out = format!("{cfg:?}");
+        assert!(out.contains("<redacted>"));
+        assert!(!out.contains("supersecretpw"));
     }
 }

@@ -175,6 +175,22 @@ async fn no_proof_in_time_closes_with_1008() {
 }
 
 #[tokio::test]
+async fn sync_room_revocation_during_challenge_wait_closes_immediately() {
+    let rooms = rooms_with(|l| l.auth_timeout = Duration::from_secs(30));
+    let router = bare(&rooms);
+    let headers = [("x-account", "51"), ("x-device", "511")];
+    let (mut c, _) = open(&router, &format!("/sync/{ROOM}"), &headers, &[])
+        .await
+        .expect("upgrade");
+    let _nonce = read_challenge(&mut c).await;
+    revocations().device(uuid::Uuid::from_u128(511));
+    let code = tokio::time::timeout(Duration::from_secs(1), close_code(&mut c))
+        .await
+        .expect("prompt close");
+    assert_eq!(code, 1008);
+}
+
+#[tokio::test]
 async fn every_connection_gets_its_own_nonce() {
     let rooms = rooms_with(|_| {});
     let router = bare(&rooms);

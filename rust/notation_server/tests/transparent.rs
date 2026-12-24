@@ -602,6 +602,10 @@ async fn a_write_over_the_quota_is_refused_and_ends_the_room() {
     // the metadata still says what the store API wrote
     let r = http(&app, "GET", "/api/store/list", Some(&token), b"").await;
     assert_eq!(r.json()["entries"][0]["size"], 3);
+    // and the oversized worker write was rolled back on disk
+    let got = http(&app, "GET", "/api/store/file/a.uninote", Some(&token), b"").await;
+    assert_eq!(got.status, StatusCode::OK);
+    assert_eq!(got.body, b"abc");
     // an account with no quota left cannot open rooms at all
     sqlx::query("UPDATE accounts SET quota_bytes = 3")
         .execute(&app.pool)
@@ -707,4 +711,35 @@ async fn a_revoked_device_cannot_join() {
         Some(401)
     );
     assert_eq!(app.fake.launched(), 0);
+}
+
+#[tokio::test]
+async fn deleting_account_with_open_transparent_room_does_not_resurrect_files() {
+    let Some(app) = setup(true).await else { return };
+    let (_, boss) = account(&app, "boss", Mode::Transparent).await;
+    sqlx::query("UPDATE accounts SET is_admin = TRUE WHERE username = 'boss'")
+        .execute(&app.pool)
+        .await
+        .expect("admin");
+    let (alice_id, alice) = account(&app, "alice", Mode::Transparent).await;
+    put_note(&app, &alice, "a.uninote", b"abc").await;
+
+    let mut c = ws(&app, "/api/room/a.uninote", &alice)
+        .await
+        .expect("upgrade");
+    assert_eq!(next_binary(&mut c).await.unwrap(), b"welcome");
+
+    let uri = format!("/api/admin/users/{}?confirm=alice", alice_id.as_uuid());
+    let r = http(&app, "DELETE", &uri, Some(&boss), b"").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(close_code(&mut c).await, 1008);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !app._dir
+            .path()
+            .join("store")
+            .join(alice_id.to_string())
+            .exists()
+    );
 }

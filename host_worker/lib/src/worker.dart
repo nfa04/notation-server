@@ -28,6 +28,7 @@ class HostWorker {
   final Map<String, Set<String>> _peers = {};
   final Completer<void> _done = Completer<void>();
   bool _shuttingDown = false;
+  int _pending = 0;
   Future<void> _queue = Future.value();
 
   HostWorker({
@@ -52,7 +53,8 @@ class HostWorker {
   Future<void> run() async {
     _write({'t': 'hello', 'protocol': workerProtocolVersion, 'edit_format_version': editFormatVersion, 'worker_version': workerVersion});
     final decoder = FrameDecoder(maxBytes: maxFrameBytes);
-    final sub = _input.listen(
+    late final StreamSubscription<List<int>> sub;
+    sub = _input.listen(
       (chunk) {
         for (final ev in decoder.add(chunk)) {
           switch (ev) {
@@ -60,8 +62,17 @@ class HostWorker {
               _error('frame_too_large', 'a frame of $length bytes is over the cap of $maxFrameBytes and was dropped');
             case FramePayload(:final payload):
               // messages are handled one after the other, in the order they came
+              _pending++;
+              if (_pending >= 64) {
+                sub.pause();
+              }
               _queue = _queue.then((_) => _handle(payload)).catchError((Object e) {
                 _error('internal', 'a message could not be handled: $e');
+              }).whenComplete(() {
+                _pending--;
+                if (_pending <= 32 && sub.isPaused) {
+                  sub.resume();
+                }
               });
           }
         }
@@ -170,6 +181,7 @@ class HostWorker {
       hostUid: uid,
       saveAfter: saveAfter,
       saveWithin: saveWithin,
+      maxBytes: m.integer('max_bytes'),
     );
     _opening.add(id);
     try {
@@ -274,7 +286,8 @@ class HostWorker {
     if (r == null || id == null) return;
     _rooms.remove(id);
     _peers.remove(id);
-    await r.close();
+    final discard = m.flag('discard') ?? false;
+    await r.close(discard: discard);
     _write({'t': 'room_closed', 'room': id, 'reason': 'closed'});
   }
 

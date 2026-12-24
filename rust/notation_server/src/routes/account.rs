@@ -171,7 +171,13 @@ async fn login(
     ClientIp(ip): ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    let username = req.username.trim().to_lowercase();
+    let Some(username) = normalise_username(&req.username) else {
+        state
+            .ip_limiter
+            .check(&format!("ip:{ip}"))
+            .map_err(|retry_after_secs| ApiError::RateLimited { retry_after_secs })?;
+        return Err(ApiError::InvalidCredentials);
+    };
     limit(&state, &ip, &username)?;
     let key = AuthKey::parse(&req.auth_key).ok_or(ApiError::BadRequest("bad_auth_key"))?;
     let row: Option<LoginRow> = sqlx::query_as(

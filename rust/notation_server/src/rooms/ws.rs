@@ -175,7 +175,7 @@ async fn run_sync(
     mut socket: WebSocket,
     waiting: Waiting,
     room: String,
-    permit: SocketPermit,
+    mut permit: SocketPermit,
     limits: Limits,
 ) {
     let Some(nonce) = proof::new_nonce() else {
@@ -190,9 +190,18 @@ async fn run_sync(
     let deadline = tokio::time::Instant::now() + limits.auth_timeout;
     // Only the first text frame counts, and it has to be the proof.
     let frame = loop {
-        let Ok(next) = tokio::time::timeout_at(deadline, socket.recv()).await else {
-            close(&mut socket, CLOSE_POLICY, "no proof", &limits).await;
-            return;
+        let next = tokio::select! {
+            () = permit.revoked() => {
+                close(&mut socket, CLOSE_POLICY, REVOKED, &limits).await;
+                return;
+            }
+            next = tokio::time::timeout_at(deadline, socket.recv()) => match next {
+                Ok(n) => n,
+                Err(_) => {
+                    close(&mut socket, CLOSE_POLICY, "no proof", &limits).await;
+                    return;
+                }
+            }
         };
         let Some(Ok(msg)) = next else {
             return;

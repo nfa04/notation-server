@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::fake_worker::Fake;
 use common::{Client, WAIT, close_code, next_binary, open, send_binary};
+use futures_util::StreamExt;
 use notation_server::app::{AppState, router};
 use notation_server::auth::{AuthKey, Mode, NewAccount, insert_account, insert_device};
 use notation_server::blind::codec::{decode_raw, encode_frame};
@@ -723,4 +724,168 @@ async fn password_change_can_keep_the_other_devices() {
             .status,
         StatusCode::OK
     );
+}
+
+fn has_snap_file(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if has_snap_file(&path) {
+                return true;
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("snap") {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn blind_room_enforces_account_quota_on_ops_and_snapshots() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
+    sqlx::query("UPDATE accounts SET quota_bytes = 20 WHERE id = $1")
+        .bind(id.as_uuid())
+        .execute(&app.pool)
+        .await
+        .expect("quota");
+
+    let (mut a, _, _) = join_blind(&app, "/api/blind-room/blind/q1", &tok_a, "p1", 0).await;
+
+    // 50-byte op exceeds quota (20) -> refused and not stored.
+    send_f(&mut a, json!({"t": "op", "client_seq": 1}), &[1u8; 50]).await;
+    let (err, _) = recv_f(&mut a).await;
+    assert_eq!(err["t"], "error");
+    assert_eq!(err["code"], "quota_exceeded");
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM blind_room_ops")
+        .fetch_one(&app.pool)
+        .await
+        .expect("count");
+    assert_eq!(count.0, 0);
+
+    // 10-byte op fits within quota -> acked at seq 1.
+    send_f(&mut a, json!({"t": "op", "client_seq": 2}), &[2u8; 10]).await;
+    let (ack, _) = recv_f(&mut a).await;
+    assert_eq!(ack["t"], "ack");
+    assert_eq!(ack["seq"], 1);
+
+    // 25-byte snapshot exceeds quota (20) -> refused and no .snap written.
+    send_f(&mut a, json!({"t": "snapshot", "seq": 1}), &[3u8; 25]).await;
+    let (snap_err, _) = recv_f(&mut a).await;
+    assert_eq!(snap_err["t"], "error");
+    assert_eq!(snap_err["code"], "quota_exceeded");
+    assert!(!has_snap_file(&app._dir.path().join("blind_rooms")));
+}
+
+#[tokio::test]
+async fn blind_room_prevents_peer_id_impersonation_and_requires_resume_token() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
+    let tok_b = another_device(&app, id).await;
+    let path = "/api/blind-room/blind/imp1";
+
+    let (mut a, _, w_a) = join_blind(&app, path, &tok_a, "p1", 0).await;
+    let resume_token = w_a["resume_token"]
+        .as_str()
+        .expect("resume_token")
+        .to_owned();
+
+    // Device B without a resume token is rejected with 1008.
+    let mut b_none = ws(&app, path, &tok_b).await.expect("upgrade");
+    send_f(
+        &mut b_none,
+        json!({"t": "hello", "peer_id": "p1", "last_seq": 0}),
+        &[],
+    )
+    .await;
+    assert_eq!(close_code(&mut b_none).await, 1008);
+
+    // Device B with a bogus resume token is also rejected with 1008.
+    let mut b_bogus = ws(&app, path, &tok_b).await.expect("upgrade");
+    send_f(
+        &mut b_bogus,
+        json!({"t": "hello", "peer_id": "p1", "resume_token": "bogus-token", "last_seq": 0}),
+        &[],
+    )
+    .await;
+    assert_eq!(close_code(&mut b_bogus).await, 1008);
+
+    // Device A's original connection was not evicted and still receives acks.
+    send_f(&mut a, json!({"t": "op", "client_seq": 1}), b"still-alive").await;
+    let (ack, _) = recv_f(&mut a).await;
+    assert_eq!(ack["t"], "ack");
+    assert_eq!(ack["seq"], 1);
+
+    // Device A can resume with the valid resume_token and receives welcome.
+    let mut a2 = ws(&app, path, &tok_a).await.expect("upgrade");
+    send_f(
+        &mut a2,
+        json!({"t": "hello", "peer_id": "p1", "resume_token": resume_token, "last_seq": 1}),
+        &[],
+    )
+    .await;
+    let welcome = loop {
+        let (h, _) = recv_f(&mut a2).await;
+        if h["t"] == "welcome" {
+            break h;
+        }
+    };
+    assert_eq!(welcome["peer_id"], "p1");
+    assert_eq!(welcome["seq"], 1);
+}
+
+#[tokio::test]
+async fn blind_room_revocation_during_handshake_delivers_no_catchup() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let (id, tok_a) = account(&app, "alice", Mode::Blind, false).await;
+    let tok_b = another_device(&app, id).await;
+    let path = "/api/blind-room/blind/rev-hs";
+
+    // Seed room with an op and a snapshot at seq 1.
+    let (mut a, _, _) = join_blind(&app, path, &tok_a, "p1", 0).await;
+    send_f(&mut a, json!({"t": "op", "client_seq": 1}), b"secret-op").await;
+    let (ack, _) = recv_f(&mut a).await;
+    assert_eq!(ack["t"], "ack");
+    assert_eq!(ack["seq"], 1);
+    send_f(&mut a, json!({"t": "snapshot", "seq": 1}), b"secret-snap").await;
+    let (ok, _) = recv_f(&mut a).await;
+    assert_eq!(ok["t"], "snapshot_ok");
+
+    // Open a second connection with tok_b without sending hello yet.
+    let mut pending = ws(&app, path, &tok_b).await.expect("upgrade");
+
+    // Revoke tok_b before handshake completes.
+    let r = http(&app, "POST", "/api/auth/logout", Some(&tok_b), b"").await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    // Pending socket closes promptly with 1008 and delivers no snapshot or op frames.
+    let code = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match pending.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+                    return u16::from(frame.code);
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_))) => {
+                    panic!("unexpected binary catch-up frame after revocation");
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_))) => {
+                    panic!("unexpected text frame after revocation");
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return 0,
+            }
+        }
+    })
+    .await
+    .expect("prompt close");
+    assert_eq!(code, 1008);
 }

@@ -1915,3 +1915,121 @@ async fn downgrading_a_share_by_posting_it_again_closes_live_rooms_opened_throug
     assert_eq!(r.json()["role"], "read");
     assert_eq!(close_code(&mut bob).await, 1008);
 }
+
+#[tokio::test]
+async fn revoking_or_downgrading_write_share_rotates_room_secret() {
+    let Some(app) = setup(true).await else { return };
+    let t = trio(&app).await;
+    put_file(
+        &app,
+        &t.alice.1,
+        &format!("{PLACE_URI}/note.uninote"),
+        b"v1",
+    )
+    .await;
+    let id = share(&app, &t.alice.1, PLACE, "carol1", "write").await;
+    accept(&app, &t.carol.1, &id).await;
+
+    let fetch_secret = || async {
+        let r = api(
+            &app,
+            "GET",
+            &format!("/api/room-invite?path={PLACE_URI}/note.uninote"),
+            Some(&t.alice.1),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK);
+        r.json()["secret"].as_str().expect("secret").to_owned()
+    };
+
+    let secret_1 = fetch_secret().await;
+
+    // Downgrading write -> read rotates the room secret.
+    let r = api(
+        &app,
+        "PATCH",
+        &format!("/api/shares/{id}"),
+        Some(&t.alice.1),
+        json!({"role": "read"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let secret_2 = fetch_secret().await;
+    assert_ne!(secret_2, secret_1);
+
+    // Restoring write and then deleting the share rotates the room secret again.
+    let r = api(
+        &app,
+        "PATCH",
+        &format!("/api/shares/{id}"),
+        Some(&t.alice.1),
+        json!({"role": "write"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let secret_3 = fetch_secret().await;
+
+    let r = api(
+        &app,
+        "DELETE",
+        &format!("/api/shares/{id}"),
+        Some(&t.alice.1),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let secret_4 = fetch_secret().await;
+    assert_ne!(secret_4, secret_3);
+}
+
+#[tokio::test]
+async fn person_share_key_is_rate_limited_and_hides_account_existence() {
+    let Some(app) = setup(false).await else {
+        return;
+    };
+    let (_, alice) = account(&app, "alice", Mode::Transparent).await;
+    let _ = account(&app, "bobby", Mode::Transparent).await;
+
+    // Unknown user and existing user without a share key return identical 404 not_found.
+    let missing = api(
+        &app,
+        "GET",
+        "/api/people/nobodyhere/share-key",
+        Some(&alice),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.json()["error"], "not_found");
+
+    let no_key = api(
+        &app,
+        "GET",
+        "/api/people/bobby/share-key",
+        Some(&alice),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(no_key.status, StatusCode::NOT_FOUND);
+    assert_eq!(no_key.json()["error"], "not_found");
+
+    // A tight account limiter triggers 429 on the 3rd request.
+    let mut cfg = test_config(app._dir.path(), "");
+    cfg.rate_account_per_min = 2;
+    let tight = router(AppState::new(app.pool.clone(), cfg));
+    for expected in [
+        StatusCode::NOT_FOUND,
+        StatusCode::NOT_FOUND,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/people/bobby/share-key")
+            .header("authorization", format!("Bearer {alice}"))
+            .body(Body::empty())
+            .expect("request");
+        let resp = tight.clone().oneshot(req).await.expect("response");
+        assert_eq!(resp.status(), expected);
+    }
+}

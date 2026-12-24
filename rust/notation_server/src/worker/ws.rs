@@ -17,6 +17,31 @@ use crate::rooms::ws::{
     CLOSE_GOING_AWAY, CLOSE_POLICY, CLOSE_TRY_AGAIN, FrameGate, REVOKED, close, send,
 };
 
+struct ByteGate {
+    window_start: Instant,
+    bytes: usize,
+    limit: usize,
+}
+
+impl ByteGate {
+    fn new(now: Instant, limit: usize) -> Self {
+        Self {
+            window_start: now,
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn allow(&mut self, now: Instant, n: usize) -> bool {
+        if now.saturating_duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(n);
+        self.bytes <= self.limit
+    }
+}
+
 pub async fn run_peer(
     mut socket: WebSocket,
     mut session: PeerSession,
@@ -25,6 +50,7 @@ pub async fn run_peer(
 ) {
     let start = Instant::now();
     let mut gate = FrameGate::with_limit(start, limits.room_frames_per_second);
+    let mut byte_gate = ByteGate::new(start, limits.room_bytes_per_second);
     let mut last_heard = start;
     let kick = session.kicked();
     let mut beat = interval(limits.ping_every.max(Duration::from_millis(10)));
@@ -43,6 +69,10 @@ pub async fn run_peer(
                     Message::Binary(bytes) => {
                         if bytes.len() > limits.room_frame_bytes || !gate.allow(now) {
                             close(&mut socket, CLOSE_POLICY, "policy", &limits).await;
+                            break;
+                        }
+                        if !byte_gate.allow(now, bytes.len()) {
+                            close(&mut socket, CLOSE_POLICY, "rate", &limits).await;
                             break;
                         }
                         last_heard = now;
