@@ -197,7 +197,14 @@ where
                 }
             }
             "close_room" => {
-                if let Some(path) = paths.remove(&room) {
+                let discard = m
+                    .header
+                    .get("discard")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(path) = paths.remove(&room)
+                    && !discard
+                {
                     let root = fake.root.lock().unwrap().clone();
                     let size = fake.write_bytes.load(Ordering::SeqCst);
                     if let Some(root) = root {

@@ -11,7 +11,7 @@
 //! worker last wrote.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -72,7 +72,7 @@ pub struct SavedEvent {
     pub account: AccountId,
     pub path: StorePath,
     pub size: u64,
-    pub backup: Option<PathBuf>,
+    pub backup: Option<Arc<BackupFile>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +145,7 @@ pub struct JoinRequest {
     /// Frames a peer may have waiting before it is closed as too slow.
     pub queue: usize,
     pub max_bytes: Option<u64>,
-    pub backup: Option<PathBuf>,
+    pub backup: Option<Arc<BackupFile>>,
 }
 
 /// What the worker (or the supervisor) tells a peer to do.
@@ -175,7 +175,8 @@ struct Room {
     path: StorePath,
     state: watch::Sender<RoomState>,
     peers: HashMap<String, PeerSlot>,
-    backup: Option<PathBuf>,
+    #[allow(dead_code)]
+    backup: Option<Arc<BackupFile>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,30 +239,34 @@ fn lock_state(m: &Mutex<State>) -> MutexGuard<'_, State> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn remove_backup(path: Option<PathBuf>) {
-    let Some(path) = path else {
-        return;
-    };
-    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn_blocking(move || {
-            let _ = std::fs::remove_file(path);
-        });
-    } else {
-        let _ = std::fs::remove_file(path);
+/// Temporary backup of a note's last valid on-disk contents. Deleted automatically once
+/// both the room and every in-flight `SavedEvent` referencing it have been dropped.
+#[derive(Debug)]
+pub struct BackupFile(PathBuf);
+
+impl BackupFile {
+    pub fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 }
 
-struct BackupGuard(Option<PathBuf>);
-
-impl BackupGuard {
-    fn take(&mut self) -> Option<PathBuf> {
-        self.0.take()
-    }
-}
-
-impl Drop for BackupGuard {
+impl Drop for BackupFile {
     fn drop(&mut self) {
-        remove_backup(self.0.take());
+        let path = std::mem::take(&mut self.0);
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            });
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -689,7 +694,6 @@ impl Workers {
                 tell_close(slot, 1013, "room closed");
             }
             r.state.send_replace(RoomState::Gone);
-            remove_backup(r.backup);
         }
     }
 
@@ -718,7 +722,6 @@ impl Workers {
             tracing::warn!(code, "the host worker could not open a room");
             if let Some(r) = s.rooms.remove(room) {
                 r.state.send_replace(RoomState::Failed(failure));
-                remove_backup(r.backup);
             }
         } else if code == "room_crashed" {
             tracing::warn!("a room crashed in the host worker");
@@ -727,7 +730,6 @@ impl Workers {
                     tell_close(slot, 1013, "room crashed");
                 }
                 r.state.send_replace(RoomState::Gone);
-                remove_backup(r.backup);
             }
         } else {
             tracing::debug!(code, "the host worker reported an error for a room");
@@ -751,7 +753,12 @@ impl Workers {
         if *r.state.borrow() != RoomState::Closing {
             r.state.send_replace(RoomState::Closing);
             if let Some(tx) = tx {
-                post(tx, vec![room_msg("close_room", &id)]);
+                let msg = Message::new(
+                    "close_room",
+                    json!({ "room": id, "discard": true }),
+                    Vec::new(),
+                );
+                post(tx, vec![msg]);
             }
         }
     }
@@ -782,7 +789,6 @@ impl Workers {
                 .send_replace(RoomState::Failed(JoinError::Unavailable(
                     Unavailable::Restarting,
                 )));
-            remove_backup(r.backup);
         }
     }
 
@@ -805,7 +811,6 @@ impl Workers {
                         tell_close(slot, 1008, "revoked");
                     }
                     r.state.send_replace(RoomState::Gone);
-                    remove_backup(r.backup);
                 }
                 let (wtx, wrx) = tokio::sync::oneshot::channel();
                 s.pending_closed.entry(id.clone()).or_default().push(wtx);
@@ -855,7 +860,7 @@ impl Workers {
     /// Takes a place in the room of this note, opening the room on the worker if this is the first.
     /// The caller has authenticated the peer and checked its access to `req.path`.
     pub async fn join(self: &Arc<Self>, req: JoinRequest) -> Result<PeerSession, JoinError> {
-        let mut backup = BackupGuard(req.backup);
+        let mut backup = req.backup;
         let relative = format!("{}/{}", req.account, req.path);
         if relative.len() > 1024 {
             return Err(JoinError::BadPath);
@@ -1003,7 +1008,6 @@ impl Workers {
                 tell_close(slot, 1013, "room did not open");
             }
             r.state.send_replace(RoomState::Gone);
-            remove_backup(r.backup);
             if let Some(tx) = tx {
                 post(tx, vec![room_msg("close_room", room)]);
             }

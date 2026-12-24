@@ -2,7 +2,8 @@
 //! the worker has written.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -11,7 +12,7 @@ use tokio::fs;
 use tokio::io::AsyncReadExt;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::host::{SavedEvent, SavedOutcome};
+use super::host::{BackupFile, SavedEvent, SavedOutcome};
 use crate::config::Config;
 use crate::db::unix_now;
 use crate::error::ApiError;
@@ -89,7 +90,7 @@ pub async fn backup_note(
     cfg: &Config,
     account: AccountId,
     path: &StorePath,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<Option<Arc<BackupFile>>> {
     let root = cfg.store_dir().join(account.to_string());
     let Some(disk) = existing_path(&root, path).await? else {
         return Ok(None);
@@ -101,7 +102,7 @@ pub async fn backup_note(
         .map(|b| crate::ids::hex(&b))?;
     let backup = tmp_dir.join(format!("bak-{name}.part"));
     fs::copy(&disk, &backup).await?;
-    Ok(Some(backup))
+    Ok(Some(BackupFile::new(backup)))
 }
 
 async fn restore_from_backup(backup: &Path, disk: &Path, tmp_dir: &Path) -> io::Result<()> {
@@ -140,7 +141,7 @@ async fn rollback_note(pool: &PgPool, cfg: &Config, ev: &SavedEvent) {
         Some((_, expected_size, expected_etag)) => {
             if let Some(backup) = &ev.backup
                 && let Ok(Some(disk)) = existing_path(&root, &ev.path).await
-                && restore_from_backup(backup, &disk, &cfg.tmp_dir())
+                && restore_from_backup(backup.path(), &disk, &cfg.tmp_dir())
                     .await
                     .is_ok()
             {
@@ -198,7 +199,7 @@ pub async fn record_saved(pool: &PgPool, cfg: &Config, ev: &SavedEvent) -> Saved
             if let Some(backup) = &ev.backup
                 && let Ok(Some(disk)) = existing_path(&root, &ev.path).await
             {
-                let _ = fs::copy(&disk, backup).await;
+                let _ = fs::copy(&disk, backup.path()).await;
             }
             SavedOutcome::Recorded
         }
@@ -283,5 +284,24 @@ mod tests {
         }
         std::fs::write(dir.path().join("server_secret"), b"short").unwrap();
         assert!(ServerSecret::load_or_create(dir.path()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn backup_file_stays_alive_while_cloned_arc_is_held_and_cleans_up_on_last_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bak-test.part");
+        std::fs::write(&path, b"abc").unwrap();
+        let room_ref = BackupFile::new(path.clone());
+        let saved_ref = Arc::clone(&room_ref);
+        drop(room_ref);
+        assert_eq!(std::fs::read(saved_ref.path()).unwrap(), b"abc");
+        drop(saved_ref);
+        for _ in 0..50 {
+            if !path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!path.exists());
     }
 }
